@@ -79,10 +79,27 @@ const spark = new SparkRenderer({
 
 ## `dispose()`
 
-Dispose of the `SparkRenderer` and all associated resources. Mainly useful
-for secondary renderers that you've create but no longer need. If you are
-repeatedly creating and disposing of renderers, make sure to clean up so you
-don't run out of GPU resources.
+Start shutting down the `SparkRenderer`. New updates stop immediately; GPU
+resources are released after pending work finishes. Use `shutdown()` when the
+caller needs to await completion.
+
+## `shutdown()`
+
+Returns the same promise on repeated calls. Cancels scheduled updates, terminates
+sort and LoD workers, waits for in-flight GPU readbacks, and releases resources.
+It leaves the supplied `THREE.WebGLRenderer` alive.
+
+When a secondary renderer borrows another renderer's `lodInstances`, construct it
+with `ownsLodInstances: false` and `enableDriveLod: false`. Unregistering meshes
+and shutting down that renderer will leave the borrowed map and textures intact.
+The default is `ownsLodInstances: true`.
+
+## `SparkRenderer.shutdownAll(renderer)`
+
+Await shutdown of all Spark instances using the supplied `THREE.WebGLRenderer`
+before disposing that WebGL renderer or losing its context. Other WebGL contexts
+remain active. Global fullscreen resources are released after the last Spark
+instance shuts down.
 
 ## `update({ scene, camera })`
 

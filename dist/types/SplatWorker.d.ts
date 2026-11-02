@@ -9,6 +9,7 @@ export declare class SplatWorker {
     queue: (() => void)[] | null;
     messages: Record<number, PromiseRecord>;
     static currentId: number;
+    private disposed;
     constructor();
     onMessage(event: MessageEvent): void;
     tryExclusive<T>(callback: (worker: SplatWorker) => Promise<T>): Promise<T> | null;

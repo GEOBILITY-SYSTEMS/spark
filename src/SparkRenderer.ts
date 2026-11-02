@@ -174,6 +174,8 @@ export interface SparkRendererOptions {
    * @default true (if enableLod is true)
    */
   enableDriveLod?: boolean;
+  /** Set false when lodInstances belongs to another renderer. */
+  ownsLodInstances?: boolean;
   /**
    * Whether to enable page fetching for LoD.
    * @default true
@@ -474,6 +476,12 @@ export class SparkRenderer extends THREE.Mesh {
   readPause = 1;
   sortPause = 0;
   sortDelay = 0;
+  private readonly ownsLodInstances: boolean;
+  private closing = false;
+  private shutdownPromise?: Promise<void>;
+  private pendingSort: Promise<void> = Promise.resolve();
+  private pendingLod: Promise<unknown> = Promise.resolve();
+  private static liveRenderers = new Set<SparkRenderer>();
 
   constructor(options: SparkRendererOptions) {
     if (!options) {
@@ -541,6 +549,7 @@ export class SparkRenderer extends THREE.Mesh {
     this.enableLod = options.enableLod ?? true;
     // enableDriveLod defaults to true if enableLod is true, false otherwise
     this.enableDriveLod = options.enableDriveLod ?? this.enableLod;
+    this.ownsLodInstances = options.ownsLodInstances ?? true;
     this.enableLodFetching = options.enableLodFetching ?? true;
     this.lodSplatCount = options.lodSplatCount;
     this.lodSplatScale = options.lodSplatScale ?? 1.0;
@@ -623,6 +632,7 @@ export class SparkRenderer extends THREE.Mesh {
         );
       }
     }
+    SparkRenderer.liveRenderers.add(this);
   }
 
   static makeUniforms() {
@@ -689,17 +699,42 @@ export class SparkRenderer extends THREE.Mesh {
   }
 
   dispose() {
+    void this.shutdown();
+  }
+
+  /** Stop all Spark work before destroying a shared WebGLRenderer. */
+  static async shutdownAll(renderer: THREE.WebGLRenderer): Promise<void> {
+    await Promise.all(
+      [...SparkRenderer.liveRenderers]
+        .filter((spark) => spark.renderer === renderer)
+        .map((spark) => spark.shutdown()),
+    );
+  }
+
+  /** Await before destroying the WebGLRenderer used by this instance. */
+  shutdown(): Promise<void> {
+    if (this.shutdownPromise) return this.shutdownPromise;
+    this.closing = true;
+    this.autoUpdate = false;
+    this.sortDirty = false;
+    this.onDirty = undefined;
+    clearTimeout(this.updateTimeoutId);
+    clearTimeout(this.sortTimeoutId);
+    this.updateTimeoutId = undefined;
+    this.sortTimeoutId = undefined;
+    // Termination rejects worker calls, including a worker that stopped responding.
+    this.sortWorker?.dispose();
+    this.lodWorker?.dispose();
+    this.shutdownPromise = Promise.allSettled([
+      this.pendingSort,
+      this.pendingLod,
+    ]).then(() => this.releaseResources());
+    return this.shutdownPromise;
+  }
+
+  private releaseResources() {
     // @ts-ignore Object3D has a dispose method in Three.js >= r186
     super.dispose?.();
-
-    if (this.updateTimeoutId !== undefined) {
-      clearTimeout(this.updateTimeoutId);
-      this.updateTimeoutId = undefined;
-    }
-    if (this.sortTimeoutId !== undefined) {
-      clearTimeout(this.sortTimeoutId);
-      this.sortTimeoutId = undefined;
-    }
 
     this.geometry.dispose();
     this.material.dispose();
@@ -727,23 +762,53 @@ export class SparkRenderer extends THREE.Mesh {
       accumulator.dispose();
     }
 
-    const instances = this.lodInstances.values();
-    this.lodInstances.clear();
-    for (const instance of instances) {
-      instance.texture.dispose();
+    if (this.ownsLodInstances) {
+      for (const instance of this.lodInstances.values()) {
+        instance.texture.dispose();
+      }
+      this.lodInstances.clear();
+    } else {
+      this.lodInstances = new Map();
     }
 
     if (this.sortWorker) {
-      this.sortWorker.dispose();
       this.sortWorker = null;
     }
     if (this.lodWorker) {
-      this.lodWorker.dispose();
       this.lodWorker = null;
     }
     if (this.pager) {
       this.pager.dispose();
       this.pager = undefined;
+    }
+    this.registeredSplatGenerators.clear();
+    this.registeredGlobalEdits.clear();
+    this.sorting = false;
+    SparkRenderer.liveRenderers.delete(this);
+    if (SparkRenderer.liveRenderers.size === 0) {
+      // Fullscreen passes are global; other live renderers may still use them.
+      const textures = new Set<THREE.Texture>([
+        SparkRenderer.emptyOrdering,
+        ...SplatAccumulator.emptyTextures,
+      ]);
+      for (const pass of [
+        PackedSplats.fullScreenQuad,
+        Readback.fullScreenQuad,
+        SplatAccumulator.fullScreenQuad,
+      ]) {
+        const material = pass.material;
+        if (material instanceof THREE.ShaderMaterial) {
+          for (const { value } of Object.values(material.uniforms)) {
+            for (const texture of Array.isArray(value) ? value : [value]) {
+              if (texture instanceof THREE.Texture) textures.add(texture);
+            }
+          }
+        }
+        pass.dispose();
+        material.dispose();
+        pass.material = new THREE.RawShaderMaterial({ visible: false });
+      }
+      for (const texture of textures) texture.dispose();
     }
   }
 
@@ -769,7 +834,7 @@ export class SparkRenderer extends THREE.Mesh {
 
   unregisterSplatGenerator(generator: SplatGenerator) {
     if (this.registeredSplatGenerators.delete(generator)) {
-      if (generator instanceof SplatMesh) {
+      if (generator instanceof SplatMesh && this.ownsLodInstances) {
         this.lodInstances.get(generator)?.texture.dispose();
         this.lodInstances.delete(generator);
         this.lodDirty = true;
@@ -809,6 +874,7 @@ export class SparkRenderer extends THREE.Mesh {
   }
 
   setDirty() {
+    if (this.closing) return;
     if (!this.dirty) {
       this.dirty = true;
       this.onDirty?.();
@@ -821,6 +887,7 @@ export class SparkRenderer extends THREE.Mesh {
     camera: THREE.Camera,
   ) {
     const spark = SparkRenderer.sparkOverride ?? this;
+    if (spark.closing) return;
 
     const frame = renderer.info.render.frame;
     const isNewFrame = frame !== spark.lastFrame;
@@ -999,6 +1066,7 @@ export class SparkRenderer extends THREE.Mesh {
     camera: THREE.Camera;
     autoUpdate: boolean;
   }) {
+    if (this.closing) return;
     const renderer = this.renderer;
     if (this.ownsTimer) {
       this.timer.update();
@@ -1106,11 +1174,17 @@ export class SparkRenderer extends THREE.Mesh {
     await this.driveSort();
   }
 
-  private async driveSort() {
-    if (this.sorting || !this.sortDirty) {
-      return;
-    }
+  private driveSort(): Promise<void> {
+    if (this.closing || !this.sortDirty) return Promise.resolve();
+    if (this.sorting) return this.pendingSort;
+    this.pendingSort = this.sortInternal().catch((error) => {
+      this.sorting = false;
+      if (!this.closing) throw error;
+    });
+    return this.pendingSort;
+  }
 
+  private async sortInternal() {
     if (this.sortTimeoutId !== undefined) {
       clearTimeout(this.sortTimeoutId);
       this.sortTimeoutId = undefined;
@@ -1135,6 +1209,7 @@ export class SparkRenderer extends THREE.Mesh {
     if (this.readPause > 0) {
       await new Promise((resolve) => setTimeout(resolve, this.readPause));
     }
+    if (this.closing) return;
 
     const current = this.current;
 
@@ -1156,10 +1231,12 @@ export class SparkRenderer extends THREE.Mesh {
       numSplats,
       readback,
     });
+    if (this.closing) return;
 
     if (this.sortPause > 0) {
       await new Promise((resolve) => setTimeout(resolve, this.sortPause));
     }
+    if (this.closing) return;
 
     if (!this.sortWorker) {
       this.sortWorker = new SplatWorker();
@@ -1173,6 +1250,7 @@ export class SparkRenderer extends THREE.Mesh {
     if (this.sortDelay > 0) {
       await new Promise((resolve) => setTimeout(resolve, this.sortDelay));
     }
+    if (this.closing) return;
 
     this.readback32 = result.readback;
 
@@ -1355,7 +1433,7 @@ export class SparkRenderer extends THREE.Mesh {
       }
     }
 
-    this.ensureLodWorker().tryExclusive(async (worker) => {
+    const pending = this.ensureLodWorker().tryExclusive(async (worker) => {
       try {
         await this.driveLodExclusive(worker, {
           hasPaged,
@@ -1379,6 +1457,11 @@ export class SparkRenderer extends THREE.Mesh {
         }
       }
     });
+    if (pending) {
+      this.pendingLod = pending.catch((error) => {
+        if (!this.closing) throw error;
+      });
+    }
   }
 
   /** Body of the LoD update, run with exclusive access to the LoD worker. */

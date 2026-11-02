@@ -150,6 +150,8 @@ export interface SparkRendererOptions {
      * @default true (if enableLod is true)
      */
     enableDriveLod?: boolean;
+    /** Set false when lodInstances belongs to another renderer. */
+    ownsLodInstances?: boolean;
     /**
      * Whether to enable page fetching for LoD.
      * @default true
@@ -429,6 +431,12 @@ export declare class SparkRenderer extends THREE.Mesh {
     readPause: number;
     sortPause: number;
     sortDelay: number;
+    private readonly ownsLodInstances;
+    private closing;
+    private shutdownPromise?;
+    private pendingSort;
+    private pendingLod;
+    private static liveRenderers;
     constructor(options: SparkRendererOptions);
     static makeUniforms(): {
         renderSize: {
@@ -523,6 +531,11 @@ export declare class SparkRenderer extends THREE.Mesh {
         };
     };
     dispose(): void;
+    /** Stop all Spark work before destroying a shared WebGLRenderer. */
+    static shutdownAll(renderer: THREE.WebGLRenderer): Promise<void>;
+    /** Await before destroying the WebGLRenderer used by this instance. */
+    shutdown(): Promise<void>;
+    private releaseResources;
     register(object: SplatGenerator | SplatEdit): this;
     unregister(object: SplatGenerator | SplatEdit): this;
     registerSplatGenerator(generator: SplatGenerator): this;
@@ -540,6 +553,7 @@ export declare class SparkRenderer extends THREE.Mesh {
     }): Promise<void>;
     private updateInternal;
     private driveSort;
+    private sortInternal;
     private ensureLodWorker;
     defaultSplatTarget(): 500000 | 750000 | 1000000 | 1500000 | 2500000;
     private driveLod;

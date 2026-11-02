@@ -1,0 +1,183 @@
+import * as THREE from "three";
+import { afterEach, expect, test, vi } from "vitest";
+import { SparkRenderer } from "../../src/SparkRenderer";
+import { SplatAccumulator } from "../../src/SplatAccumulator";
+import { SplatMesh } from "../../src/SplatMesh";
+import { SplatWorker } from "../../src/SplatWorker";
+
+const renderers: SparkRenderer[] = [];
+function createRenderer(
+  options: Partial<ConstructorParameters<typeof SparkRenderer>[0]> = {},
+) {
+  const renderer = new SparkRenderer({
+    renderer: {
+      getContext: () => ({ getExtension: () => null }),
+    } as unknown as THREE.WebGLRenderer,
+    ...options,
+  });
+  renderers.push(renderer);
+  return renderer;
+}
+function createWorker() {
+  const worker = Object.create(SplatWorker.prototype) as SplatWorker;
+  worker.worker = { terminate: vi.fn() } as unknown as Worker;
+  worker.messages = {};
+  worker.queue = null;
+  worker.worker.postMessage = vi.fn();
+  return worker;
+}
+
+afterEach(async () => {
+  await Promise.all(renderers.splice(0).map((renderer) => renderer.shutdown()));
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+test("shutdown is idempotent, cancels scheduled work and releases owned LoD textures once", async () => {
+  vi.useFakeTimers();
+  const renderer = createRenderer();
+  const texture = new THREE.DataTexture();
+  const dispose = vi.spyOn(texture, "dispose");
+  renderer.lodInstances.set(new SplatMesh(), {
+    lodId: 1,
+    numSplats: 0,
+    indices: new Uint32Array(),
+    texture,
+  });
+  const update = vi.fn();
+  renderer.updateTimeoutId = setTimeout(update, 10);
+  renderer.sortTimeoutId = setTimeout(update, 10);
+  const shutdown = renderer.shutdown();
+  expect(renderer.shutdown()).toBe(shutdown);
+  renderer.dispose();
+  await shutdown;
+  await vi.runAllTimersAsync();
+  expect(update).not.toHaveBeenCalled();
+  expect(dispose).toHaveBeenCalledTimes(1);
+  expect(renderer.lodInstances.size).toBe(0);
+});
+
+test("borrowed LoD data survives unregistering and shutting down a layer renderer", async () => {
+  const source = createRenderer();
+  const layer = createRenderer({
+    enableDriveLod: false,
+    ownsLodInstances: false,
+    renderer: source.renderer,
+  });
+  const mesh = new SplatMesh();
+  const texture = new THREE.DataTexture();
+  const dispose = vi.spyOn(texture, "dispose");
+  source.lodInstances.set(mesh, {
+    lodId: 1,
+    numSplats: 0,
+    indices: new Uint32Array(),
+    texture,
+  });
+  layer.lodInstances = source.lodInstances;
+  layer.register(mesh);
+  layer.unregister(mesh);
+  await layer.shutdown();
+  expect(source.lodInstances.size).toBe(1);
+  expect(dispose).not.toHaveBeenCalled();
+  await source.shutdown();
+  expect(dispose).toHaveBeenCalledTimes(1);
+});
+
+test("shutdown waits for an in-flight GPU readback without starting a worker afterwards", async () => {
+  const renderer = createRenderer();
+  renderer.readPause = 0;
+  renderer.sortDirty = true;
+  let finish!: () => void;
+  const readback = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const internal = renderer as unknown as {
+    driveSort(): Promise<void>;
+    readbackDepth(): Promise<void>;
+  };
+  vi.spyOn(internal, "readbackDepth").mockReturnValue(readback);
+  const dispose = vi.spyOn(renderer.geometry, "dispose");
+  const sorting = internal.driveSort();
+  const shutdown = renderer.shutdown();
+  await Promise.resolve();
+  expect(dispose).not.toHaveBeenCalled();
+  finish();
+  await Promise.all([sorting, shutdown]);
+  expect(dispose).toHaveBeenCalledTimes(1);
+  expect(renderer.sortWorker).toBeNull();
+});
+
+test("shutdown terminates unresponsive worker calls and waits for the shared context layers", async () => {
+  const source = createRenderer();
+  const layer = createRenderer({
+    renderer: source.renderer,
+    enableDriveLod: false,
+    ownsLodInstances: false,
+  });
+  const other = createRenderer();
+  const worker = createWorker();
+  source.sortWorker = worker;
+  source.readPause = 0;
+  source.sortDirty = true;
+  const internal = source as unknown as {
+    driveSort(): Promise<void>;
+    readbackDepth(): Promise<void>;
+  };
+  vi.spyOn(internal, "readbackDepth").mockResolvedValue(undefined);
+  const sorting = internal.driveSort();
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(Object.keys(worker.messages)).toHaveLength(1);
+  const layerDispose = vi.spyOn(layer.geometry, "dispose");
+  const otherDispose = vi.spyOn(other.geometry, "dispose");
+  await SparkRenderer.shutdownAll(source.renderer);
+  await sorting;
+  expect(worker.worker.terminate).toHaveBeenCalledTimes(1);
+  expect(layerDispose).toHaveBeenCalledTimes(1);
+  expect(otherDispose).not.toHaveBeenCalled();
+  await expect(worker.call("sortSplats32", {} as never)).rejects.toThrow(
+    "Worker terminate",
+  );
+});
+
+test("shared fullscreen resources remain available until the last renderer shuts down", async () => {
+  const first = createRenderer();
+  const second = createRenderer();
+  const material = new THREE.RawShaderMaterial({
+    uniforms: { input: { value: new THREE.Texture() } },
+  });
+  const dispose = vi.spyOn(material, "dispose");
+  const textureDispose = vi.spyOn(material.uniforms.input.value, "dispose");
+  SplatAccumulator.fullScreenQuad.material = material;
+  await first.shutdown();
+  expect(dispose).not.toHaveBeenCalled();
+  await second.shutdown();
+  expect(dispose).toHaveBeenCalledTimes(1);
+  expect(textureDispose).toHaveBeenCalledTimes(1);
+  expect(SplatAccumulator.fullScreenQuad.material).not.toBe(material);
+});
+
+test("shutdown cancels an in-flight LoD traversal without waiting for the worker", async () => {
+  const renderer = createRenderer();
+  const worker = createWorker();
+  renderer.lodWorker = worker;
+  renderer.lodDirty = true;
+  const internal = renderer as unknown as {
+    driveLod(options: {
+      visibleGenerators: SplatMesh[];
+      camera: THREE.Camera;
+      scene: THREE.Scene;
+    }): void;
+  };
+  internal.driveLod({
+    visibleGenerators: [],
+    camera: new THREE.PerspectiveCamera(),
+    scene: new THREE.Scene(),
+  });
+  expect(Object.keys(worker.messages)).toHaveLength(1);
+  const dispose = vi.spyOn(renderer.material, "dispose");
+  await renderer.shutdown();
+  expect(worker.worker.terminate).toHaveBeenCalledTimes(1);
+  expect(dispose).toHaveBeenCalledTimes(1);
+  expect(worker.queue).toBeNull();
+});

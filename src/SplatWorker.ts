@@ -14,12 +14,14 @@ export class SplatWorker {
   queue: (() => void)[] | null = null;
   messages: Record<number, PromiseRecord> = {};
   static currentId = 0;
+  private disposed = false;
 
   constructor() {
     this.worker = new BundledWorker();
     this.worker.onmessage = (event) => this.onMessage(event);
     WASM_MODULE.then((module) => {
-      this.worker.postMessage({ name: "init-wasm", module });
+      if (!this.disposed)
+        this.worker.postMessage({ name: "init-wasm", module });
     });
   }
 
@@ -74,6 +76,7 @@ export class SplatWorker {
     args: Parameters<rpcHandlers[T]>[0],
     options: { onStatus?: (data: unknown) => void } = {},
   ): Promise<R> {
+    if (this.disposed) throw new Error("Worker terminate");
     const id = ++SplatWorker.currentId;
     const promise = new Promise<R>((resolve, reject) => {
       this.messages[id] = {
@@ -90,6 +93,8 @@ export class SplatWorker {
   }
 
   dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
     this.worker.terminate();
 
     const messages = Object.values(this.messages);
