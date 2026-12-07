@@ -774,12 +774,10 @@ function traverseLodTrees({
     keyInstances.map(([_key, instance]) => instance.coneFoveate),
   );
 
-  const lodFunction =
-    traverseMode === "dynamic"
-      ? dynamic_traverse_lod_trees
-      : traverse_lod_trees;
-  const traverse = (budget: number) => {
-    const result = lodFunction(
+  // The rendered cut updates incrementally; the raycast cut is small and
+  // rebuilt each time so it doesn't disturb the rendered one.
+  const traverse = (budget: number, incremental: boolean) => {
+    const args = [
       budget,
       pixelScaleLimit,
       lastPixelLimit,
@@ -791,6 +789,11 @@ function traverseLodTrees({
       coneFoveates,
       coneFov0s,
       coneFovs,
+    ] as const;
+    const result = (
+      traverseMode === "dynamic"
+        ? dynamic_traverse_lod_trees(...args)
+        : traverse_lod_trees(...args, incremental)
     ) as {
       instanceIndices: {
         lodId: number;
@@ -807,7 +810,7 @@ function traverseLodTrees({
     return { ...result, keyIndices };
   };
 
-  const { keyIndices, chunks, pixelLimit } = traverse(maxSplats);
+  const { keyIndices, chunks, pixelLimit } = traverse(maxSplats, true);
 
   let raycastIndices: InstanceIndices | undefined;
   if (raycastSplats) {
@@ -817,6 +820,7 @@ function traverseLodTrees({
     );
     raycastIndices = traverse(
       Math.min(raycastSplats, Math.round(totalSplats * 0.1)),
+      false,
     ).keyIndices;
   }
 

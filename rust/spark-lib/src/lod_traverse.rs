@@ -80,8 +80,11 @@ pub fn f16_bits_to_f32(bits: u16) -> f32 {
 impl LodTraverseInstance<'_> {
     #[inline]
     pub fn pixel_scale(&self, splat: &LodSplat) -> f32 {
-        let center = splat.center();
-        let size = splat.size();
+        self.pixel_scale_at(splat.center(), splat.size())
+    }
+
+    #[inline]
+    pub fn pixel_scale_at(&self, center: Vec3A, size: f32) -> f32 {
         let delta = center - self.origin;
         let distance = delta.length().max(1.0e-6);
         let inv_distance = 1.0 / distance;
@@ -120,10 +123,10 @@ const MIN_EXPONENT: i32 = -40;
 const MAX_EXPONENT: i32 = 40;
 const MIN_BUCKET_KEY: i32 = (127 + MIN_EXPONENT) << MANTISSA_BUCKET_BITS;
 const BATCH_SIZE: usize = 32;
-const NUM_BUCKETS: usize = ((MAX_EXPONENT - MIN_EXPONENT + 1) << MANTISSA_BUCKET_BITS) as usize;
+pub(crate) const NUM_BUCKETS: usize = ((MAX_EXPONENT - MIN_EXPONENT + 1) << MANTISSA_BUCKET_BITS) as usize;
 
 #[inline]
-fn bucket_index(pixel_scale: f32) -> usize {
+pub(crate) fn bucket_index(pixel_scale: f32) -> usize {
     let key = (pixel_scale.to_bits() >> BUCKET_SHIFT) as i32 - MIN_BUCKET_KEY;
     key.clamp(0, NUM_BUCKETS as i32 - 1) as usize
 }

@@ -6,6 +6,7 @@ use half::f16;
 use itertools::izip;
 use js_sys::{Array, Object, Reflect, Uint32Array};
 use ordered_float::OrderedFloat;
+use spark_lib::lod_cut::LodCut;
 use spark_lib::lod_traverse::{LodSplat, LodTraverseInstance, LodTraverser};
 use wasm_bindgen::prelude::*;
 
@@ -101,6 +102,9 @@ struct LodState {
     next_id: u32,
     lod_trees: AHashMap<u32, LodTree>,
     buffer: Vec<u32>,
+    /// Keeps the rendered cut between updates.
+    cut: LodCut,
+    /// Stateless traversal for the occasional small raycast cut.
     traverser: LodTraverser,
 }
 
@@ -110,6 +114,7 @@ impl LodState {
             next_id: 1000,
             lod_trees: AHashMap::new(),
             buffer: Vec::new(),
+            cut: LodCut::new(),
             traverser: LodTraverser::new(),
         }
     }
@@ -225,9 +230,12 @@ pub fn dispose_lod_tree(lod_id: u32) {
 pub fn update_lod_trees(lod_ids: &[u32], page_bases: &[u32], chunk_bases: &[u32], counts: &[u32], lod_trees: &Array) -> Result<Object, JsValue> {
     STATE.with_borrow_mut(|state| {
         for (&lod_id, &page_base, &chunk_base, &count, lod_tree_data) in izip!(lod_ids, page_bases, chunk_bases, counts, lod_trees.iter()) {
-            let lod_tree = state.lod_trees.get_mut(&lod_id).unwrap();
             let pages = count.div_ceil(65536);
             let base_page = page_base >> 16;
+            for page in 0..pages {
+                state.cut.invalidate_page(base_page + page);
+            }
+            let lod_tree = state.lod_trees.get_mut(&lod_id).unwrap();
             let base_chunk = chunk_base >> 16;
 
             if (base_page + pages) > lod_tree.page_to_chunk.len() as u32 {
@@ -351,6 +359,7 @@ pub fn traverse_lod_trees(
     view_to_objects: &[f32], lod_scales: &[f32],
     behind_foveates: &[f32], cone_foveates: &[f32],
     cone_fov0s: &[f32], cone_fovs: &[f32],
+    incremental: bool,
 ) -> anyhow::Result<Object, JsValue> {
     let max_splats = max_splats as usize;
     let num_instances = lod_ids.len();
@@ -374,7 +383,7 @@ pub fn traverse_lod_trees(
     }
 
     STATE.with_borrow_mut(|state| {
-        let LodState { lod_trees, traverser, .. } = state;
+        let LodState { lod_trees, cut, traverser, .. } = state;
         let borrowed: Vec<_> = lod_ids.iter().map(|lod_id| {
             let lod_tree = lod_trees.get(lod_id).unwrap();
             (lod_tree.splats.borrow(), &lod_tree.chunk_to_page)
@@ -402,10 +411,16 @@ pub fn traverse_lod_trees(
             }
         }).collect();
 
-        let stats = traverser.traverse(&instances, max_splats, pixel_scale_limit);
+        let (stats, outputs, touched) = if incremental {
+            let stats = cut.traverse(&instances, max_splats, pixel_scale_limit);
+            (stats, &cut.outputs, &cut.touched)
+        } else {
+            let stats = traverser.traverse(&instances, max_splats, pixel_scale_limit);
+            (stats, &traverser.outputs, &traverser.touched)
+        };
 
         let instance_indices = Array::new();
-        for (inst_index, instance_output) in traverser.outputs.iter().enumerate() {
+        for (inst_index, instance_output) in outputs.iter().enumerate() {
             let rows = instance_output.len().div_ceil(16384);
             let capacity = rows * 16384;
             let output = Uint32Array::new_with_length(capacity as u32);
@@ -419,7 +434,7 @@ pub fn traverse_lod_trees(
         }
 
         let out_chunks = Array::new();
-        for &(lod_id, chunk) in traverser.touched.iter() {
+        for &(lod_id, chunk) in touched.iter() {
             let pair = Array::new();
             pair.push(&JsValue::from(lod_id));
             pair.push(&JsValue::from(chunk));

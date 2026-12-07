@@ -28,6 +28,7 @@ pub mod splat_encode;
 pub mod ordering;
 pub mod chunk_tree;
 pub mod lod_traverse;
+pub mod lod_cut;
 pub mod sh_clustering;
 
 #[cfg(not(any(feature = "gsplat", feature = "csplat")))]
