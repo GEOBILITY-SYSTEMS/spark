@@ -1,11 +1,12 @@
-use std::{array, cell::{Ref, RefCell}, collections::BinaryHeap, rc::Rc};
+use std::{array, cell::{Ref, RefCell}, rc::Rc};
 
-use ahash::{AHashMap, AHashSet};
-use glam::{Vec3, Vec3A};
+use ahash::AHashMap;
+use glam::Vec3A;
 use half::f16;
 use itertools::izip;
 use js_sys::{Array, Object, Reflect, Uint32Array};
 use ordered_float::OrderedFloat;
+use spark_lib::lod_traverse::{LodSplat, LodTraverseInstance, LodTraverser};
 use wasm_bindgen::prelude::*;
 
 const MAX_SPLAT_CHUNK: usize = 65536;
@@ -89,65 +90,6 @@ impl<T: Ord> FourHeap<T> {
     }
 }
 
-type Frontier<T> = BinaryHeap<T>;
-
-#[derive(Debug, Clone, Default)]
-struct LodSplat {
-    center: [f16; 3],
-    size: f16,
-    child_start: u32,
-    child_count: u16,
-}
-
-impl LodSplat {
-    fn new_f16(center: [f16; 3], size: f16, child_start: u32, child_count: u16) -> Self {
-        Self { center, size, child_start, child_count }
-    }
-
-    #[allow(dead_code)]
-    fn new(center: Vec3, size: f32, child_start: u32, child_count: u16) -> Self {
-        let center = center.to_array().map(|x| f16::from_f32(x));
-        let size = f16::from_f32(size);
-        Self::new_f16(center, size, child_start, child_count)
-    }
-
-    fn center(&self) -> Vec3A {
-        Vec3A::from_array(self.center.map(|x| x.to_f32()))
-    }
-
-    fn size(&self) -> f32 {
-        self.size.to_f32()
-    }
-}
-
-// #[derive(Debug, Clone, Default)]
-// struct LodSplat {
-//     center: Vec3,
-//     size: f32,
-//     child_start: u32,
-//     child_count: u16,
-// }
-
-// impl LodSplat {
-//     fn new_f16(center: [f16; 3], size: f16, child_start: u32, child_count: u16) -> Self {
-//         let center = Vec3::from_array(center.map(|x| x.to_f32()));
-//         let size = size.to_f32();
-//         Self::new(center, size, child_start, child_count)
-//     }
-
-//     fn new(center: Vec3, size: f32, child_start: u32, child_count: u16) -> Self {
-//         Self { center, size, child_start, child_count }
-//     }
-
-//     fn center(&self) -> Vec3A {
-//         self.center.to_vec3a()
-//     }
-
-//     fn size(&self) -> f32 {
-//         self.size
-//     }
-// }
-
 #[derive(Debug, Clone, Default)]
 struct LodTree {
     splats: Rc<RefCell<Vec<LodSplat>>>,
@@ -158,11 +100,8 @@ struct LodTree {
 struct LodState {
     next_id: u32,
     lod_trees: AHashMap<u32, LodTree>,
-    frontier: Frontier<(OrderedFloat<f32>, u32, u32)>,
-    output: Vec<(u32, u32)>,
-    touched: Vec<(u32, u32)>,
-    touched_set: AHashSet<(u32, u32)>,
     buffer: Vec<u32>,
+    traverser: LodTraverser,
 }
 
 impl LodState {
@@ -170,11 +109,8 @@ impl LodState {
         Self {
             next_id: 1000,
             lod_trees: AHashMap::new(),
-            frontier: Frontier::new(),
-            output: Vec::new(),
-            touched: Vec::new(),
-            touched_set: AHashSet::new(),
             buffer: Vec::new(),
+            traverser: LodTraverser::new(),
         }
     }
 }
@@ -438,162 +374,74 @@ pub fn traverse_lod_trees(
     }
 
     STATE.with_borrow_mut(|state| {
-        let LodState { lod_trees, frontier, output, touched, touched_set, .. } = state;
+        let LodState { lod_trees, traverser, .. } = state;
+        let borrowed: Vec<_> = lod_ids.iter().map(|lod_id| {
+            let lod_tree = lod_trees.get(lod_id).unwrap();
+            (lod_tree.splats.borrow(), &lod_tree.chunk_to_page)
+        }).collect();
         let instances: Vec<_> = lod_ids.iter().enumerate().map(|(index, &lod_id)| {
-            let lod_tree = lod_trees.get(&lod_id).unwrap();
-            let LodTree { splats, page_to_chunk, chunk_to_page } = &lod_tree;
+            let (splats, chunk_to_page) = &borrowed[index];
             let i16 = index * 16;
             let forward = Vec3A::from_slice(&view_to_objects[(i16 + 8)..(i16 + 11)]).normalize().map(|x| -x);
             let origin = Vec3A::from_slice(&view_to_objects[(i16 + 12)..(i16 + 15)]);
-            let lod_scale = lod_scales[index];
-            let behind_foveate = behind_foveates[index];
-            let cone_foveate = cone_foveates[index];
             let cone_dot0 = if cone_fov0s[index] > 0.0 { (0.5 * cone_fov0s[index].clamp(0.0, 180.0)).to_radians().cos() } else { 1.0 };
             let cone_dot = if cone_fovs[index] > 0.0 { (0.5 * cone_fovs[index].clamp(0.0, 180.0)).to_radians().cos() } else { 1.0 };
-            let cone_dot = cone_dot.min(cone_dot0);
-            (lod_id, splats.borrow(), page_to_chunk, chunk_to_page, origin, forward, lod_scale, behind_foveate, cone_foveate, cone_dot0, cone_dot)
+            let root_page = if root_pages[index] == 0xFFFFFFFF { 0 } else { root_pages[index] };
+            LodTraverseInstance {
+                lod_id,
+                splats: splats.as_slice(),
+                chunk_to_page: chunk_to_page.as_slice(),
+                root_index: root_page << 16,
+                origin,
+                forward,
+                lod_scale: lod_scales[index],
+                behind_foveate: behind_foveates[index],
+                cone_foveate: cone_foveates[index],
+                cone_dot0,
+                cone_dot: cone_dot.min(cone_dot0),
+            }
         }).collect();
 
-        let mut num_splats = 0;
-        frontier.clear();
-        output.clear();
-        output.reserve(max_splats);
-        touched.clear();
-        touched_set.clear();
+        let stats = traverser.traverse(&instances, max_splats, pixel_scale_limit);
 
-        for (inst_index, instance) in instances.iter().enumerate() {
-            let (lod_id, splats, ..) = instance;
-            let root_page = root_pages[inst_index];
-            let root_page = if root_page == 0xFFFFFFFF { 0 } else { root_page };
-            let root_index = root_page << 16;
-            let pixel_scale = compute_pixel_scale(&splats[root_index as usize], instance);
-            frontier.push((OrderedFloat(pixel_scale), inst_index as u32, root_index));
-            num_splats += 1;
-
-            if touched_set.insert((*lod_id, 0)) {
-                touched.push((*lod_id, 0));
-            }
-        }
-        
-        let mut min_pixel_scale = f32::INFINITY;
-        let mut leaf_count = 0;
-
-        while let Some(&(OrderedFloat(pixel_scale), inst_index, paged_index)) = frontier.peek() {
-            min_pixel_scale = min_pixel_scale.min(pixel_scale);
-            if pixel_scale <= pixel_scale_limit {
-                break;
-            }
-
-            let instance = &instances[inst_index as usize];
-            let (lod_id, splats, _page_to_chunk, chunk_to_page, ..) = instance;
-            let LodSplat { child_count, child_start, .. } = splats[paged_index as usize];
-
-            if child_count == 0 {
-                _ = frontier.pop();
-                output.push((inst_index, paged_index));
-                leaf_count += 1;
-                continue;
-            }
-
-            let new_num_splats = num_splats - 1 + child_count as usize;
-            if new_num_splats > max_splats {
-                break;
-            }
-
-            _ = frontier.pop();
-
-            let first_chunk = child_start >> 16;
-            if touched_set.insert((*lod_id, first_chunk)) {
-                touched.push((*lod_id, first_chunk));
-            }
-
-            let last_chunk = (child_start + child_count as u32 - 1) >> 16;
-            if last_chunk != first_chunk && touched_set.insert((*lod_id, last_chunk)) {
-                touched.push((*lod_id, last_chunk));
-            }
-
-            if last_chunk as usize >= chunk_to_page.len() {
-                output.push((inst_index, paged_index));
-                continue;
-            }
-            let first_page = chunk_to_page[first_chunk as usize];
-            let last_page = chunk_to_page[last_chunk as usize];
-
-            if first_page == 0xFFFFFFFF || last_page == 0xFFFFFFFF {
-                output.push((inst_index, paged_index));
-                continue;
-            }
-
-            for child in child_start..child_start + child_count as u32 {
-                let child_chunk = (child >> 16) as usize;
-                let child_page = chunk_to_page[child_chunk];
-                let paged_index = (child_page << 16) | (child & 0xffff);
-                let pixel_scale = compute_pixel_scale(&splats[paged_index as usize], instance);
-                if pixel_scale <= pixel_scale_limit {
-                    output.push((inst_index, paged_index));
-                } else {
-                    frontier.push((OrderedFloat(pixel_scale), inst_index, paged_index));
-                }
-            }
-
-            num_splats = new_num_splats;
-        }
-
-        let output_size = output.len();
-        let frontier_size = frontier.len();
-
-        for (_, inst_index, paged_index) in frontier.drain() {
-            output.push((inst_index, paged_index));
-        }
-
-        let mut instance_counts = Vec::new();
-        instance_counts.resize(num_instances, 0);
-        for &(inst_index, _) in output.iter() {
+        let mut instance_counts = vec![0usize; num_instances];
+        for &(inst_index, _) in traverser.output.iter() {
             instance_counts[inst_index as usize] += 1;
         }
-
-        let mut instance_outputs = Vec::with_capacity(num_instances);
-        for counts in instance_counts {
-            instance_outputs.push(Vec::with_capacity(counts));
-        }
-
-        for &(inst_index, paged_index) in output.iter() {
+        let mut instance_outputs: Vec<Vec<u32>> = instance_counts.into_iter().map(Vec::with_capacity).collect();
+        for &(inst_index, paged_index) in traverser.output.iter() {
             instance_outputs[inst_index as usize].push(paged_index);
         }
 
         let instance_indices = Array::new();
-
-        for (inst_index, instance_output) in instance_outputs.iter_mut().enumerate() {
-            // instance_output.sort_unstable();
+        for (inst_index, instance_output) in instance_outputs.iter().enumerate() {
             let rows = instance_output.len().div_ceil(16384);
             let capacity = rows * 16384;
             let output = Uint32Array::new_with_length(capacity as u32);
-            output.subarray(0, instance_output.len() as u32).copy_from(&instance_output);
+            output.subarray(0, instance_output.len() as u32).copy_from(instance_output);
 
             let result = Object::new();
-            let lod_id = instances[inst_index].0;
-            Reflect::set(&result, &JsValue::from_str("lodId"), &JsValue::from(lod_id)).unwrap();
+            Reflect::set(&result, &JsValue::from_str("lodId"), &JsValue::from(instances[inst_index].lod_id)).unwrap();
             Reflect::set(&result, &JsValue::from_str("numSplats"), &JsValue::from(instance_output.len() as u32)).unwrap();
             Reflect::set(&result, &JsValue::from_str("indices"), &JsValue::from(output)).unwrap();
             instance_indices.push(&JsValue::from(result));
         }
 
         let out_chunks = Array::new();
-
-        for &(inst_index, chunk) in touched.iter() {
+        for &(lod_id, chunk) in traverser.touched.iter() {
             let pair = Array::new();
-            pair.push(&JsValue::from(inst_index));
+            pair.push(&JsValue::from(lod_id));
             pair.push(&JsValue::from(chunk));
             out_chunks.push(&JsValue::from(pair));
         }
 
         let result = Object::new();
-        Reflect::set(&result, &JsValue::from_str("pixelLimit"), &JsValue::from(min_pixel_scale)).unwrap();
+        Reflect::set(&result, &JsValue::from_str("pixelLimit"), &JsValue::from(stats.min_pixel_scale)).unwrap();
         Reflect::set(&result, &JsValue::from_str("instanceIndices"), &JsValue::from(instance_indices)).unwrap();
         Reflect::set(&result, &JsValue::from_str("chunks"), &JsValue::from(out_chunks)).unwrap();
-        Reflect::set(&result, &JsValue::from_str("outputSize"), &JsValue::from(output_size)).unwrap();
-        Reflect::set(&result, &JsValue::from_str("frontierSize"), &JsValue::from(frontier_size)).unwrap();
-        Reflect::set(&result, &JsValue::from_str("leafCount"), &JsValue::from(leaf_count)).unwrap();
+        Reflect::set(&result, &JsValue::from_str("outputSize"), &JsValue::from(stats.output_size)).unwrap();
+        Reflect::set(&result, &JsValue::from_str("frontierSize"), &JsValue::from(stats.frontier_size)).unwrap();
+        Reflect::set(&result, &JsValue::from_str("leafCount"), &JsValue::from(stats.leaf_count)).unwrap();
         Ok(result)
     })
 }
