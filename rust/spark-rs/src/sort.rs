@@ -65,27 +65,29 @@ pub fn sort_internal(buffers: &mut SortBuffers, num_splats: usize) -> Result<u32
 }
 
 const DEPTH_INFINITY_F32: u32 = 0x7f800000;
-// 16-bit radix (2 passes)
-const RADIX_BITS: u32 = 16;
-const RADIX_BASE: usize = 1 << RADIX_BITS; // 65536
+const RADIX_BITS: u32 = 11;
+const RADIX_BASE: usize = 1 << RADIX_BITS;
 const RADIX_MASK: u32 = RADIX_BASE as u32 - 1;
+/// Two 11-bit digits. Positive f32 bit patterns order like their values, so
+/// keys are rebased onto the frame's depth range and the lowest bits dropped
+/// until the span fits. A depth range of 1:1000 still keeps ~19 bits of
+/// relative precision, far beyond what visible splat ordering needs, while
+/// the 2048-entry histograms stay in L1 cache.
+const KEY_BITS: u32 = 2 * RADIX_BITS;
 
 #[derive(Default)]
 pub struct Sort32Buffers {
-    /// raw f32 bit‑patterns (one per splat)
+    /// raw f32 bit-patterns (one per splat)
     pub readback: Vec<u32>,
     /// output indices
     pub ordering: Vec<u32>,
-    /// bucket counts / offsets (length == RADIX_BASE)
-    pub buckets16lo: Vec<u32>,
-    /// bucket counts / offsets (length == RADIX_BASE)
-    pub buckets16hi: Vec<u32>,
-    /// scratch space for (key, index)
+    /// scratch space for (reduced key << 32 | index) after the first pass
     pub scratch: Vec<u64>,
+    pub buckets_low: Vec<u32>,
+    pub buckets_high: Vec<u32>,
 }
 
 impl Sort32Buffers {
-    /// ensure all internal buffers are large enough for up to `max_splats`
     pub fn ensure_size(&mut self, max_splats: usize) {
         if self.readback.len() < max_splats {
             self.readback.resize(max_splats, 0);
@@ -96,160 +98,124 @@ impl Sort32Buffers {
         if self.scratch.len() < max_splats {
             self.scratch.resize(max_splats, 0);
         }
-        if self.buckets16lo.len() < RADIX_BASE {
-            self.buckets16lo.resize(RADIX_BASE, 0);
-        }
-        if self.buckets16hi.len() < RADIX_BASE {
-            self.buckets16hi.resize(RADIX_BASE, 0);
-        }
+        self.buckets_low.resize(RADIX_BASE, 0);
+        self.buckets_high.resize(RADIX_BASE, 0);
     }
 }
 
 fn prefix_sum_exclusive(buckets: &mut [u32]) -> u32 {
     let mut sum = 0u32;
-    for b in buckets.iter_mut() {
-        let tmp = *b;
-        *b = sum;
-        sum = sum.wrapping_add(tmp);
+    for bucket in buckets.iter_mut() {
+        let count = *bucket;
+        *bucket = sum;
+        sum = sum.wrapping_add(count);
     }
     sum
 }
 
-/// Two‑pass radix sort (base 2¹⁶) of 32‑bit float bit‑patterns,
-/// descending order (largest keys first).
+/// Sorts splat indices by f32 depth bit-pattern, largest (farthest) first.
+/// Keys >= +Infinity mark culled splats and are dropped.
 pub fn sort32_internal(
     buffers: &mut Sort32Buffers,
     max_splats: usize,
     num_splats: usize,
 ) -> Result<u32, String> {
-    // make sure our buffers can hold `max_splats`
     buffers.ensure_size(max_splats);
-
-    let Sort32Buffers { readback, ordering, buckets16lo, buckets16hi, scratch } = buffers;
+    let Sort32Buffers { readback, ordering, scratch, buckets_low, buckets_high } = buffers;
     let keys = &readback[..num_splats];
 
-    // tally low and high buckets (branchless)
-    buckets16lo.fill(0);
-    buckets16hi.fill(0);
+    let mut min_key = u32::MAX;
+    let mut max_key = 0u32;
+    for &key in keys {
+        if key < DEPTH_INFINITY_F32 {
+            min_key = min_key.min(key);
+            max_key = max_key.max(key);
+        }
+    }
+    if min_key > max_key {
+        return Ok(0);
+    }
+    let span_bits = 32 - (max_key - min_key).leading_zeros();
+    let shift = span_bits.saturating_sub(KEY_BITS);
+    let reduce = |key: u32| (max_key - key) >> shift;
 
-    macro_rules! tick {
-        ($key:expr) => {{
-            let valid = ($key < DEPTH_INFINITY_F32) as u32;
-            let inv = !$key;
-            let lo = inv & RADIX_MASK;
-            let hi = inv >> RADIX_BITS;
+    buckets_low.fill(0);
+    buckets_high.fill(0);
+    for &key in keys {
+        if key < DEPTH_INFINITY_F32 {
+            let reduced = reduce(key);
+            buckets_low[(reduced & RADIX_MASK) as usize] += 1;
+            buckets_high[(reduced >> RADIX_BITS) as usize] += 1;
+        }
+    }
+    let active_splats = prefix_sum_exclusive(buckets_low);
+    prefix_sum_exclusive(buckets_high);
 
-            // by mask above: lo < 65536 == buckets16lo.len() == RADIX_BASE
-            unsafe { *buckets16lo.get_unchecked_mut(lo as usize) += valid; }
-            // by shift above: hi < 65536 == buckets16hi.len() == RADIX_BASE
-            unsafe { *buckets16hi.get_unchecked_mut(hi as usize) += valid; }
-        }};
+    for (index, &key) in keys.iter().enumerate() {
+        if key < DEPTH_INFINITY_F32 {
+            let reduced = reduce(key);
+            let slot = &mut buckets_low[(reduced & RADIX_MASK) as usize];
+            scratch[*slot as usize] = ((reduced as u64) << 32) | index as u64;
+            *slot += 1;
+        }
     }
 
-    let mut chunks = keys.chunks_exact(8);
-
-    for chunk in chunks.by_ref() {
-        tick!(chunk[0]);
-        tick!(chunk[1]);
-        tick!(chunk[2]);
-        tick!(chunk[3]);
-        tick!(chunk[4]);
-        tick!(chunk[5]);
-        tick!(chunk[6]);
-        tick!(chunk[7]);
-    }
-
-    for &k in chunks.remainder() {
-        tick!(k);
-    }
-
-    // exclusive prefix‑sum → starting offsets
-    let active_splats = prefix_sum_exclusive(buckets16lo);
-    prefix_sum_exclusive(buckets16hi);
-
-    // ——— Pass #1: bucket by inv(low 16 bits) ———
-
-    // scatter into scratch by low bits of inv
-    macro_rules! place {
-        ($key:expr, $idx:expr) => {{
-            if $key < DEPTH_INFINITY_F32 {
-                let inv = !$key;
-                let lo = (inv & RADIX_MASK) as usize;
-                // by mask above: lo < 65536 == buckets16lo.len() == RADIX_BASE
-                let pos = unsafe { *buckets16lo.get_unchecked(lo) } as usize;
-                let inv_idx = ((inv as u64) << 32) | ($idx as u64);
-
-                // by design we have pos < active_splats <= max_splats <= scratch.len()
-                unsafe { *scratch.get_unchecked_mut(pos) = inv_idx; }
-                // by mask above: lo < 65536 == buckets16lo.len() == RADIX_BASE
-                unsafe { *buckets16lo.get_unchecked_mut(lo) += 1; }
-            }
-        }};
-    }
-
-    let mut chunks = keys.chunks_exact(8);
-    let mut i = 0;
-
-    for chunk in chunks.by_ref() {
-        place!(chunk[0], i);
-        place!(chunk[1], i + 1);
-        place!(chunk[2], i + 2);
-        place!(chunk[3], i + 3);
-        place!(chunk[4], i + 4);
-        place!(chunk[5], i + 5);
-        place!(chunk[6], i + 6);
-        place!(chunk[7], i + 7);
-
-        i += 8;
-    }
-
-    for &k in chunks.remainder() {
-        place!(k, i);
-        i += 1;
-    }
-
-    // ——— Pass #2: bucket by inv(high 16 bits) ———
-
-    // scatter into final ordering by high bits of inv
-    macro_rules! place2 {
-        ($inv_idx:expr) => {{
-            let idx = $inv_idx as u32;
-            let hi = (($inv_idx >> 48) & RADIX_MASK as u64) as usize;
-            // by mask above: hi < 65536 == buckets16hi.len() == RADIX_BASE
-            let pos = unsafe { *buckets16hi.get_unchecked(hi) } as usize;
-
-            // by design we have pos < active_splats <= max_splats <= ordering.len()
-            unsafe { *ordering.get_unchecked_mut(pos) = idx; }
-            // by mask above: hi < 65536 == buckets16hi.len() == RADIX_BASE
-            unsafe { *buckets16hi.get_unchecked_mut(hi) += 1; }
-        }};
-    }
-
-    let mut chunks = scratch[..active_splats as usize].chunks_exact(8);
-
-    for chunk in chunks.by_ref() {
-        place2!(chunk[0]);
-        place2!(chunk[1]);
-        place2!(chunk[2]);
-        place2!(chunk[3]);
-        place2!(chunk[4]);
-        place2!(chunk[5]);
-        place2!(chunk[6]);
-        place2!(chunk[7]);
-    }
-
-    for &inv_idx in chunks.remainder() {
-        place2!(inv_idx);
-    }
-
-    // sanity‑check: last bucket should have consumed all entries
-    if buckets16hi[RADIX_BASE - 1] != active_splats {
-        return Err(format!(
-            "Expected {} active splats but got {}",
-            active_splats,
-            buckets16hi[RADIX_BASE - 1]
-        ));
+    for &entry in &scratch[..active_splats as usize] {
+        let slot = &mut buckets_high[(entry >> (32 + RADIX_BITS)) as usize];
+        ordering[*slot as usize] = entry as u32;
+        *slot += 1;
     }
 
     Ok(active_splats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(keys: Vec<u32>) {
+        let mut buffers = Sort32Buffers::default();
+        buffers.ensure_size(keys.len());
+        buffers.readback[..keys.len()].copy_from_slice(&keys);
+        let active = sort32_internal(&mut buffers, keys.len(), keys.len()).unwrap() as usize;
+
+        let mut expected: Vec<u32> = (0..keys.len() as u32).filter(|&i| keys[i as usize] < DEPTH_INFINITY_F32).collect();
+        expected.sort_by(|&a, &b| keys[b as usize].cmp(&keys[a as usize]));
+        assert_eq!(active, expected.len());
+
+        let order = &buffers.ordering[..active];
+        let mut seen = order.to_vec();
+        seen.sort_unstable();
+        let mut reference = expected.clone();
+        reference.sort_unstable();
+        assert_eq!(seen, reference, "ordering is not a permutation of active splats");
+
+        let depths: Vec<f32> = order.iter().map(|&i| f32::from_bits(keys[i as usize])).collect();
+        let max_depth = depths.iter().cloned().fold(0.0f32, f32::max);
+        for pair in depths.windows(2) {
+            let tolerance = pair[0].max(pair[1]) * 1.0e-4 + max_depth * 1.0e-7;
+            assert!(pair[0] + tolerance >= pair[1], "out of order: {} then {}", pair[0], pair[1]);
+        }
+    }
+
+    #[test]
+    fn sorts_descending_and_drops_culled() {
+        let mut state = 12345u32;
+        let mut next = || { state = state.wrapping_mul(1664525).wrapping_add(1013904223); state };
+        let keys: Vec<u32> = (0..200_000).map(|_| {
+            let value = next();
+            if value % 17 == 0 { DEPTH_INFINITY_F32 } else if value % 23 == 0 { 0xffffffff } else {
+                (0.05 + (value as f32 / u32::MAX as f32) * 2000.0).to_bits()
+            }
+        }).collect();
+        check(keys);
+    }
+
+    #[test]
+    fn handles_narrow_and_degenerate_ranges() {
+        check((0..1000).map(|i| (10.0 + i as f32 * 1.0e-5).to_bits()).collect());
+        check(vec![5.0f32.to_bits(); 100]);
+        check(vec![DEPTH_INFINITY_F32; 10]);
+        check(vec![]);
+    }
 }
