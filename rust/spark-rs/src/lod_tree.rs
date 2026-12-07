@@ -404,17 +404,8 @@ pub fn traverse_lod_trees(
 
         let stats = traverser.traverse(&instances, max_splats, pixel_scale_limit);
 
-        let mut instance_counts = vec![0usize; num_instances];
-        for &(inst_index, _) in traverser.output.iter() {
-            instance_counts[inst_index as usize] += 1;
-        }
-        let mut instance_outputs: Vec<Vec<u32>> = instance_counts.into_iter().map(Vec::with_capacity).collect();
-        for &(inst_index, paged_index) in traverser.output.iter() {
-            instance_outputs[inst_index as usize].push(paged_index);
-        }
-
         let instance_indices = Array::new();
-        for (inst_index, instance_output) in instance_outputs.iter().enumerate() {
+        for (inst_index, instance_output) in traverser.outputs.iter().enumerate() {
             let rows = instance_output.len().div_ceil(16384);
             let capacity = rows * 16384;
             let output = Uint32Array::new_with_length(capacity as u32);

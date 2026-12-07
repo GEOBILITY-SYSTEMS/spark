@@ -6,8 +6,6 @@
 //! Nodes within one bucket differ by less than ~2.2% in pixel scale, so the
 //! refinement order matches an exact priority queue to within that tolerance.
 
-use std::sync::OnceLock;
-
 use glam::Vec3A;
 use half::f16;
 
@@ -41,32 +39,17 @@ impl LodSplat {
 
     #[inline]
     pub fn center(&self) -> Vec3A {
-        let table = f16_table();
         Vec3A::new(
-            table[self.center[0].to_bits() as usize],
-            table[self.center[1].to_bits() as usize],
-            table[self.center[2].to_bits() as usize],
+            f16_bits_to_f32(self.center[0].to_bits()),
+            f16_bits_to_f32(self.center[1].to_bits()),
+            f16_bits_to_f32(self.center[2].to_bits()),
         )
     }
 
     #[inline]
     pub fn size(&self) -> f32 {
-        f16_table()[self.size.to_bits() as usize]
+        f16_bits_to_f32(self.size.to_bits())
     }
-}
-
-/// WebAssembly has no f16 instructions, so `half` falls back to a branchy
-/// software conversion. A 256 KiB table stays cache resident and is several
-/// times faster in the traversal's inner loop.
-pub fn f16_table() -> &'static [f32; 65536] {
-    static TABLE: OnceLock<Box<[f32; 65536]>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table = Box::new([0.0f32; 65536]);
-        for (bits, value) in table.iter_mut().enumerate() {
-            *value = f16::from_bits(bits as u16).to_f32();
-        }
-        table
-    })
 }
 
 #[derive(Debug, Clone)]
@@ -84,16 +67,21 @@ pub struct LodTraverseInstance<'a> {
     pub cone_dot: f32,
 }
 
+/// WebAssembly has no f16 instructions and `half` falls back to a branchy
+/// software conversion. For finite values, shifting the exponent and mantissa
+/// into place and rescaling by 2^112 rebiases the exponent and normalizes
+/// subnormals exactly, without branches.
+#[inline(always)]
+pub fn f16_bits_to_f32(bits: u16) -> f32 {
+    let bits = bits as u32;
+    f32::from_bits(((bits & 0x8000) << 16) | ((bits & 0x7fff) << 13)) * f32::from_bits(0x7780_0000)
+}
+
 impl LodTraverseInstance<'_> {
     #[inline]
     pub fn pixel_scale(&self, splat: &LodSplat) -> f32 {
-        let table = f16_table();
-        let center = Vec3A::new(
-            table[splat.center[0].to_bits() as usize],
-            table[splat.center[1].to_bits() as usize],
-            table[splat.center[2].to_bits() as usize],
-        );
-        let size = table[splat.size.to_bits() as usize];
+        let center = splat.center();
+        let size = splat.size();
         let delta = center - self.origin;
         let distance = delta.length().max(1.0e-6);
         let inv_distance = 1.0 / distance;
@@ -159,8 +147,8 @@ struct TouchedChunks {
 
 pub struct LodTraverser {
     buckets: Vec<Vec<FrontierEntry>>,
-    /// (instance index, paged splat index) of every selected splat.
-    pub output: Vec<(u32, u32)>,
+    /// Paged splat indices selected for each instance, in instance order.
+    pub outputs: Vec<Vec<u32>>,
     /// (lod id, chunk) of every chunk the traversal wanted, in priority order.
     pub touched: Vec<(u32, u32)>,
     touched_chunks: Vec<TouchedChunks>,
@@ -177,7 +165,7 @@ impl LodTraverser {
     pub fn new() -> Self {
         Self {
             buckets: (0..NUM_BUCKETS).map(|_| Vec::new()).collect(),
-            output: Vec::new(),
+            outputs: Vec::new(),
             touched: Vec::new(),
             touched_chunks: Vec::new(),
             epoch: 0,
@@ -209,9 +197,14 @@ impl LodTraverser {
         }
         let epoch = self.epoch;
 
-        self.output.clear();
-        let tree_splats: usize = instances.iter().map(|instance| instance.splats.len()).sum();
-        self.output.reserve(max_splats.min(tree_splats));
+        self.outputs.resize_with(instances.len(), Vec::new);
+        self.outputs.truncate(instances.len());
+        for output in self.outputs.iter_mut() {
+            output.clear();
+        }
+        if let [instance] = instances {
+            self.outputs[0].reserve(max_splats.min(instance.splats.len()));
+        }
         self.touched.clear();
         for bucket in self.buckets.iter_mut() {
             bucket.clear();
@@ -221,7 +214,7 @@ impl LodTraverser {
         let table_of_instance: Vec<usize> =
             instances.iter().map(|instance| self.touched_table(instance.lod_id)).collect();
 
-        let Self { buckets, output, touched, touched_chunks, .. } = self;
+        let Self { buckets, outputs, touched, touched_chunks, .. } = self;
         let mut touch = |table: usize, chunk: u32| {
             let TouchedChunks { lod_id, marks } = &mut touched_chunks[table];
             let chunk_index = chunk as usize;
@@ -299,7 +292,7 @@ impl LodTraverser {
                 let FrontierEntry { child_count, child_start, .. } = entry;
 
                 if child_count == 0 || entry.pixel_scale <= pixel_scale_limit {
-                    output.push((entry.instance as u32, entry.paged_index));
+                    outputs[entry.instance as usize].push(entry.paged_index);
                     if child_count == 0 {
                         leaf_count += 1;
                     }
@@ -327,22 +320,23 @@ impl LodTraverser {
                     || chunk_to_page[first_chunk as usize] == u32::MAX
                     || chunk_to_page[last_chunk as usize] == u32::MAX
                 {
-                    output.push((entry.instance as u32, entry.paged_index));
+                    outputs[entry.instance as usize].push(entry.paged_index);
                     continue;
                 }
 
+                let output = &mut outputs[entry.instance as usize];
                 for child in child_start..child_start + child_count as u32 {
                     let child_page = chunk_to_page[(child >> 16) as usize];
                     let paged_index = (child_page << 16) | (child & 0xffff);
                     let splat = &instance.splats[paged_index as usize];
                     if splat.child_count == 0 {
-                        output.push((entry.instance as u32, paged_index));
+                        output.push(paged_index);
                         leaf_count += 1;
                         continue;
                     }
                     let pixel_scale = instance.pixel_scale(splat);
                     if pixel_scale <= pixel_scale_limit {
-                        output.push((entry.instance as u32, paged_index));
+                        output.push(paged_index);
                     } else {
                         let bucket = bucket_index(pixel_scale);
                         buckets[bucket].push(FrontierEntry {
@@ -360,11 +354,13 @@ impl LodTraverser {
             }
         }
 
-        let output_size = output.len();
+        let output_size = outputs.iter().map(Vec::len).sum::<usize>();
         for bucket in buckets.iter_mut() {
-            output.extend(bucket.drain(..).map(|entry| (entry.instance as u32, entry.paged_index)));
+            for entry in bucket.drain(..) {
+                outputs[entry.instance as usize].push(entry.paged_index);
+            }
         }
-        let frontier_size = output.len() - output_size;
+        let frontier_size = outputs.iter().map(Vec::len).sum::<usize>() - output_size;
 
         LodTraverseStats { min_pixel_scale, output_size, frontier_size, leaf_count }
     }
@@ -494,13 +490,23 @@ mod tests {
     }
 
     #[test]
+    fn converts_every_finite_f16_exactly() {
+        for bits in 0..=u16::MAX {
+            let value = f16::from_bits(bits);
+            if value.is_finite() {
+                assert_eq!(f16_bits_to_f32(bits).to_bits(), value.to_f32().to_bits(), "bits {bits:#06x}");
+            }
+        }
+    }
+
+    #[test]
     fn matches_reference_when_budget_is_not_binding() {
         let tree = build_tree(200_000, 3);
         let pages = identity_pages(&tree);
         let instance = instance(&tree, &pages);
         let mut traverser = LodTraverser::new();
         let stats = traverser.traverse(std::slice::from_ref(&instance), 10_000_000, 0.01);
-        let mut ours: Vec<u32> = traverser.output.iter().map(|&(_, index)| index).collect();
+        let mut ours: Vec<u32> = traverser.outputs[0].clone();
         let mut expected = reference(&instance, 10_000_000, 0.01);
         ours.sort_unstable();
         expected.sort_unstable();
@@ -516,7 +522,7 @@ mod tests {
         let mut traverser = LodTraverser::new();
         for budget in [1_000, 20_000, 60_000] {
             traverser.traverse(std::slice::from_ref(&instance), budget, 1.0e-4);
-            let ours: Vec<u32> = traverser.output.iter().map(|&(_, index)| index).collect();
+            let ours: Vec<u32> = traverser.outputs[0].clone();
             assert!(ours.len() <= budget, "{} > {budget}", ours.len());
             assert!(ours.len() >= budget * 9 / 10, "budget {budget} underused: {}", ours.len());
             assert_valid_cut(&tree, &ours);
@@ -537,7 +543,7 @@ mod tests {
         let instance = instance(&tree, &pages);
         let mut traverser = LodTraverser::new();
         traverser.traverse(std::slice::from_ref(&instance), 250_000, 1.0e-5);
-        let output: Vec<u32> = traverser.output.iter().map(|&(_, index)| index).collect();
+        let output: Vec<u32> = traverser.outputs[0].clone();
         assert!(output.iter().all(|&index| index >> 16 != 2 && index >> 16 != 4), "selected a non-resident splat");
         assert_valid_cut(&tree, &output);
         let chunks: HashSet<u32> = traverser.touched.iter().map(|&(lod_id, chunk)| { assert_eq!(lod_id, 7); chunk }).collect();
