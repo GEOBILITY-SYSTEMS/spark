@@ -24,6 +24,8 @@ export declare class PagedSplats implements SplatSource {
     sh2Codes?: Uint32Array;
     sh3Codes?: Uint32Array | [Uint32Array, Uint32Array];
     numSplats: number;
+    /** Total splats in the file (all LoD levels), known once the header loads. */
+    totalSplats: number;
     splatEncoding?: SplatEncoding;
     radMetaPromise?: Promise<{
         meta: RadMeta;
@@ -31,6 +33,9 @@ export declare class PagedSplats implements SplatSource {
     }>;
     dynoNumSplats: dyno.DynoInt<"numSplats">;
     dynoIndices: dyno.DynoUsampler2D<"indices", THREE.DataTexture>;
+    /** Paged splat indices of the current LoD selection, for CPU-side readers. */
+    indices: Uint32Array;
+    private indicesTextures;
     rgbMinMaxLnScaleMinMax: dyno.DynoVec4<THREE.Vector4, "rgbMinMaxLnScaleMinMax">;
     lodOpacity: dyno.DynoBool<"lodOpacity">;
     dynoNumSh: dyno.DynoInt<"numSh">;

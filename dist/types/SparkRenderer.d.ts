@@ -196,10 +196,11 @@ export interface SparkRendererOptions {
      */
     maxPagedSplats?: number;
     /**
-     * Number of parallel chunk fetchers for LoD. These are run within a shared pool
-     * of 4 background WebWorker threads, so setting it above 4 will not have any
-     * effect. Setting it 3 leaves one spare worker for other loading/decoding tasks.
-     * @default 3
+     * Number of parallel chunk fetchers for LoD. Decoding runs within a shared pool
+     * of 4 to 8 background WebWorker threads (sized from hardwareConcurrency), so
+     * setting it above the pool size has no effect. The default leaves one spare
+     * worker for other loading/decoding tasks.
+     * @default pool size - 1
      */
     numLodFetchers?: number;
     /**
@@ -340,8 +341,11 @@ export declare class SparkRenderer extends THREE.Mesh {
     onDirty?: () => void;
     dirty: boolean;
     orderingTexture: THREE.DataTexture | null;
+    private orderingTextures;
+    private orderingArrays;
     maxSplats: number;
     activeSplats: number;
+    private accumulatorCapacityHint;
     display: SplatAccumulator;
     current: SplatAccumulator;
     accumulators: SplatAccumulator[];
