@@ -131,16 +131,27 @@ declare function initLodTree({ numSplats, lodTree, }: {
 declare function disposeLodTree({ lodId }: {
     lodId: number;
 }): void;
-declare function updateLodTrees({ ranges, }: {
-    ranges: {
-        lodId: number;
-        pageBase: number;
-        chunkBase: number;
-        count: number;
-        lodTreeData?: Uint32Array;
-    }[];
+type LodTreeRange = {
+    lodId: number;
+    pageBase: number;
+    chunkBase: number;
+    count: number;
+    lodTreeData?: Uint32Array;
+};
+declare function updateLodTrees({ ranges }: {
+    ranges: LodTreeRange[];
 }): void;
-declare function traverseLodTrees({ maxSplats, pixelScaleLimit, lastPixelLimit, instances, traverseMode, }: {
+type InstanceIndices = Record<string, {
+    lodId: number;
+    numSplats: number;
+    indices: Uint32Array;
+}>;
+/**
+ * Applies pending tree updates, traverses, and optionally traverses again with
+ * a small budget for raycasting, all in one round trip: the main thread may be
+ * busy for tens of milliseconds before it handles each reply.
+ */
+declare function traverseLodTrees({ maxSplats, pixelScaleLimit, lastPixelLimit, instances, traverseMode, lodTreeUpdates, raycastSplats, }: {
     maxSplats: number;
     pixelScaleLimit: number;
     lastPixelLimit?: number;
@@ -156,14 +167,13 @@ declare function traverseLodTrees({ maxSplats, pixelScaleLimit, lastPixelLimit, 
         coneFoveate: number;
     }>;
     traverseMode: "dynamic" | "standard";
+    lodTreeUpdates?: LodTreeRange[];
+    raycastSplats?: number;
 }): {
-    keyIndices: Record<string, {
-        lodId: number;
-        numSplats: number;
-        indices: Uint32Array;
-    }>;
+    keyIndices: InstanceIndices;
     chunks: [number, number][];
     pixelLimit: number | undefined;
+    raycastIndices: InstanceIndices | undefined;
 };
 declare function getLodTreeLevel({ lodId, level, }: {
     lodId: number;
