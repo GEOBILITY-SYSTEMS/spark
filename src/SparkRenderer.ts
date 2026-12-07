@@ -1085,9 +1085,11 @@ export class SparkRenderer extends THREE.Mesh {
     const center = camera.getWorldPosition(new THREE.Vector3());
     const dir = camera.getWorldDirection(new THREE.Vector3());
 
+    // Radial sort keys are distances from the camera, so turning in place
+    // leaves the order valid.
     const viewChanged =
       center.distanceTo(this.sortedCenter) > 0.001 ||
-      dir.dot(this.sortedDir) < 0.999;
+      (!this.sortRadial && dir.dot(this.sortedDir) < 0.999);
 
     const next = this.accumulators.pop();
     if (!next) {
@@ -1142,6 +1144,18 @@ export class SparkRenderer extends THREE.Mesh {
 
     if (autoUpdate && !needsUpdate) {
       // Triggered by auto-update but no change
+      doUpdate = false;
+    }
+
+    if (
+      autoUpdate &&
+      this.sorting &&
+      !mappingUpdated &&
+      version === this.current.version
+    ) {
+      // Only the sort metric would change, and the running sort can't use a
+      // new generation: the frame after it finishes generates for the latest
+      // view instead of regenerating every splat on every frame until then.
       doUpdate = false;
     }
 
@@ -1369,7 +1383,7 @@ export class SparkRenderer extends THREE.Mesh {
 
     const viewPos = new THREE.Vector3();
     const viewQuat = new THREE.Quaternion();
-    this.current.viewToWorld.decompose(viewPos, viewQuat, new THREE.Vector3());
+    camera.matrixWorld.decompose(viewPos, viewQuat, new THREE.Vector3());
 
     if (this.lodPosOverride) {
       viewPos.copy(this.lodPosOverride);
