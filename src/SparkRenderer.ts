@@ -8,7 +8,7 @@ import { SplatGenerator } from "./SplatGenerator";
 import { SplatGeometry } from "./SplatGeometry";
 import { SplatMesh } from "./SplatMesh";
 import { PagedSplats, SplatPager } from "./SplatPager";
-import { SplatWorker } from "./SplatWorker";
+import { SplatWorker, workerPool } from "./SplatWorker";
 import { SPLAT_TEX_HEIGHT, SPLAT_TEX_WIDTH } from "./defines";
 import { SPARK_ENABLE_HOOKS, sparkHook } from "./hooks";
 import { getShaders } from "./shaders";
@@ -220,10 +220,11 @@ export interface SparkRendererOptions {
    */
   maxPagedSplats?: number;
   /**
-   * Number of parallel chunk fetchers for LoD. These are run within a shared pool
-   * of 4 background WebWorker threads, so setting it above 4 will not have any
-   * effect. Setting it 3 leaves one spare worker for other loading/decoding tasks.
-   * @default 3
+   * Number of parallel chunk fetchers for LoD. Decoding runs within a shared pool
+   * of 4 to 8 background WebWorker threads (sized from hardwareConcurrency), so
+   * setting it above the pool size has no effect. The default leaves one spare
+   * worker for other loading/decoding tasks.
+   * @default pool size - 1
    */
   numLodFetchers?: number;
   /**
@@ -559,7 +560,7 @@ export class SparkRenderer extends THREE.Mesh {
     this.pagedExtSplats = options.pagedExtSplats ?? false;
     const defaultPages = isMobile() ? (isIos() ? 96 : 128) : 256;
     this.maxPagedSplats = options.maxPagedSplats ?? defaultPages * 65536;
-    this.numLodFetchers = options.numLodFetchers ?? 3;
+    this.numLodFetchers = options.numLodFetchers ?? workerPool.maxWorkers - 1;
     this.lodCleanupTimeoutMs = options.lodCleanupTimeoutMs ?? 3000;
     this.behindFoveate = options.behindFoveate ?? 0.2;
     this.coneFov0 = options.coneFov0 ?? 90.0;
