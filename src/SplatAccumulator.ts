@@ -143,15 +143,31 @@ export class SplatAccumulator {
 
   // Ensures our NewSplatAccumulator.target render target has enough space
   // to generate maxSplats total Gsplats, and reallocate if not large enough.
-  ensureGenerate({ maxSplats }: { maxSplats: number }) {
+  ensureGenerate({
+    maxSplats,
+    capacityHint = 0,
+  }: { maxSplats: number; capacityHint?: number }) {
     if (this.target && (maxSplats ?? 1) <= this.maxSplats) {
       return false;
     }
+    // Streaming LoD grows the splat count on nearly every update, and the
+    // first generate into a fresh target pays for zero-initializing all of it
+    // (over 100 ms at 8M splats). Allocate for the expected LoD capacity up
+    // front, and otherwise grow geometrically (bounded by one layer), so a
+    // load reallocates each accumulator only once or twice.
+    const grown = this.target
+      ? Math.min(
+          this.maxSplats * 2,
+          Math.max(maxSplats ?? 1, SPLAT_TEX_WIDTH * SPLAT_TEX_HEIGHT),
+        )
+      : 0;
     this.dispose();
 
     // The packed Gsplats are stored in a 2D array texture of max size
     // 2048 x 2048 x 2048, one RGBA32UI pixel = 4 uint32 = one Gsplat
-    const textureSize = getTextureSize(maxSplats ?? 1);
+    const textureSize = getTextureSize(
+      Math.max(maxSplats ?? 1, capacityHint, grown),
+    );
     const { width, height, depth } = textureSize;
     this.maxSplats = textureSize.maxSplats;
     this.target = new THREE.WebGLArrayRenderTarget(width, height, depth, {
@@ -448,6 +464,7 @@ export class SplatAccumulator {
     generators,
     globalEdits,
     lodInstances,
+    capacityHint,
   }: {
     renderer: THREE.WebGLRenderer;
     timer: THREE.Timer;
@@ -461,6 +478,7 @@ export class SplatAccumulator {
       SplatMesh,
       { numSplats: number; texture: THREE.DataTexture }
     >;
+    capacityHint?: number;
   }) {
     this.viewToWorld.copy(camera.matrixWorld);
     camera.getWorldPosition(this.viewOrigin);
@@ -554,7 +572,7 @@ export class SplatAccumulator {
       mappingVersion: this.mappingVersion,
       visibleGenerators,
       generate: () => {
-        this.ensureGenerate({ maxSplats });
+        this.ensureGenerate({ maxSplats, capacityHint });
 
         for (const { node, base, count } of this.mapping) {
           const { generator, covGenerator } = node;

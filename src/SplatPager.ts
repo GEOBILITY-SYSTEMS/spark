@@ -56,11 +56,19 @@ export class PagedSplats implements SplatSource {
   sh3Codes?: Uint32Array | [Uint32Array, Uint32Array];
 
   numSplats: number;
+  /** Total splats in the file (all LoD levels), known once the header loads. */
+  totalSplats = 0;
   splatEncoding?: SplatEncoding;
   radMetaPromise?: Promise<{ meta: RadMeta; chunksStart: number }>;
 
   dynoNumSplats: dyno.DynoInt<"numSplats">;
   dynoIndices: dyno.DynoUsampler2D<"indices", THREE.DataTexture>;
+  /** Paged splat indices of the current LoD selection, for CPU-side readers. */
+  indices: Uint32Array = new Uint32Array(0);
+  // The generate pass reads the indices texture every frame while the camera
+  // moves, so updates go to the other texture of the pair instead of stalling
+  // on the one in use.
+  private indicesTextures: THREE.DataTexture[] = [];
   rgbMinMaxLnScaleMinMax: dyno.DynoVec4<
     THREE.Vector4,
     "rgbMinMaxLnScaleMinMax"
@@ -113,10 +121,12 @@ export class PagedSplats implements SplatSource {
   }
 
   dispose() {
-    if (this.dynoIndices.value !== SplatPager.emptyIndicesTexture) {
-      this.dynoIndices.value.dispose();
-      this.dynoIndices.value = SplatPager.emptyIndicesTexture;
+    for (const texture of this.indicesTextures) {
+      texture.dispose();
     }
+    this.indicesTextures = [];
+    this.dynoIndices.value = SplatPager.emptyIndicesTexture;
+    this.indices = new Uint32Array(0);
 
     this.abortController.abort();
   }
@@ -162,7 +172,7 @@ export class PagedSplats implements SplatSource {
       }
       throw new Error("Failed to decode RAD header");
     })().then((metaStart) => {
-      // console.log("RAD meta: ", metaStart.meta);
+      this.totalSplats = metaStart.meta.count;
       return metaStart;
     });
 
@@ -346,41 +356,36 @@ export class PagedSplats implements SplatSource {
     const renderer = this.pager.renderer;
     this.numSplats = numSplats;
     this.dynoNumSplats.value = this.numSplats;
-    const rows = Math.ceil(numSplats / 16384);
+    this.indices = indices;
+    const rows = Math.max(1, Math.ceil(numSplats / 16384));
 
-    let indicesTexture =
-      this.dynoIndices.value === SplatPager.emptyIndicesTexture
-        ? undefined
-        : this.dynoIndices.value;
-    if (indicesTexture && rows > indicesTexture.image.height) {
-      indicesTexture.dispose();
-      indicesTexture = undefined;
+    let texture = this.indicesTextures.find(
+      (candidate) => candidate !== this.dynoIndices.value,
+    );
+    if (texture && rows > texture.image.height) {
+      texture.dispose();
+      this.indicesTextures.splice(this.indicesTextures.indexOf(texture), 1);
+      texture = undefined;
     }
-
-    if (!indicesTexture) {
-      indicesTexture = new THREE.DataTexture(
-        indices,
+    if (!texture) {
+      // Headroom so a LoD selection growing while chunks stream in does not
+      // reallocate (and fully re-upload) the texture on every update.
+      const capacityRows = Math.ceil(rows * 1.25) + 8;
+      texture = new THREE.DataTexture(
+        null,
         4096,
-        rows,
+        capacityRows,
         THREE.RGBAIntegerFormat,
         THREE.UnsignedIntType,
       );
-      indicesTexture.internalFormat = "RGBA32UI";
-      indicesTexture.needsUpdate = true;
-      renderer.initTexture(indicesTexture);
-      this.dynoIndices.value = indicesTexture;
-    } else {
-      const textureIndices = indicesTexture.image.data as Uint32Array;
-      textureIndices.set(indices.subarray(0, numSplats));
-
-      uploadU32DataTextureRows(
-        renderer,
-        indicesTexture,
-        4096,
-        rows,
-        textureIndices,
-      );
+      texture.internalFormat = "RGBA32UI";
+      texture.source.dataReady = false;
+      texture.needsUpdate = true;
+      this.indicesTextures.push(texture);
     }
+    renderer.initTexture(texture);
+    uploadU32DataTextureRows(renderer, texture, 4096, rows, indices);
+    this.dynoIndices.value = texture;
   }
 
   prepareFetchSplat() {}
@@ -467,7 +472,7 @@ export class PagedSplats implements SplatSource {
       return;
     }
     const extSplats = this.pager.extSplats;
-    const indices = this.dynoIndices.value.image.data as Uint32Array;
+    const indices = this.indices;
     const packedSplatArray = this.pager.packedTexture.value.image
       .data as Uint32Array;
     const extPackedSplatArray = this.pager.extTexture.value.image
@@ -1211,6 +1216,10 @@ export class SplatPager {
       const { splats, chunk, data } = fetched;
 
       let page = this.allocatePage();
+      // A page from the free list is not referenced by any LoD selection the
+      // generate pass can still read, so it uploads right away. Evicted pages
+      // may be, and wait for the traversal that stops referencing them.
+      const uploadNow = page !== undefined;
       if (page === undefined) {
         page = this.allocateFreeable();
         if (page === undefined) {
@@ -1243,13 +1252,17 @@ export class SplatPager {
         // (Array.length = -1 throws a RangeError)
         const firstMissingSh = shArrays.findIndex((sh) => !sh);
         if (firstMissingSh >= 0) shArrays.length = firstMissingSh;
-        this.newUploads.push({
-          page,
-          numSplats,
-          packedArray,
-          extArray,
-          shArrays,
-        });
+        if (uploadNow) {
+          this.uploadPage(page, packedArray, shArrays, extArray);
+        } else {
+          this.newUploads.push({
+            page,
+            numSplats,
+            packedArray,
+            extArray,
+            shArrays,
+          });
+        }
       } else {
         const packedArray = data.packedArray;
         const shArrays = [
@@ -1261,12 +1274,16 @@ export class SplatPager {
         // (Array.length = -1 throws a RangeError)
         const firstMissingSh = shArrays.findIndex((sh) => !sh);
         if (firstMissingSh >= 0) shArrays.length = firstMissingSh;
-        this.newUploads.push({
-          page,
-          numSplats,
-          packedArray,
-          shArrays,
-        });
+        if (uploadNow) {
+          this.uploadPage(page, packedArray, shArrays);
+        } else {
+          this.newUploads.push({
+            page,
+            numSplats,
+            packedArray,
+            shArrays,
+          });
+        }
       }
     }
   }

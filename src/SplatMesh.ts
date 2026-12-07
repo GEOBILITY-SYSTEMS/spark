@@ -1061,7 +1061,7 @@ export class SplatMesh extends SplatGenerator {
     const indices =
       this.raycastIndices?.indices ??
       (paged
-        ? (this.paged?.dynoIndices.value.image.data as Uint32Array)
+        ? this.paged?.indices
         : this.context.enableLod.value
           ? (this.context.lodIndices.value.image.data as Uint32Array)
           : null) ??

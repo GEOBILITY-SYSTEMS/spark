@@ -372,8 +372,15 @@ export class SparkRenderer extends THREE.Mesh {
   dirty: boolean;
 
   orderingTexture: THREE.DataTexture | null = null;
+  // Sort results upload into the texture not being drawn, so the upload never
+  // waits on the GPU finishing the frame that still reads the other one.
+  private orderingTextures: THREE.DataTexture[] = [];
+  private orderingArrays: Uint32Array<ArrayBuffer>[] = [];
   maxSplats = 0;
   activeSplats = 0;
+  // Expected splat count of the LoD selection, so accumulators allocate once
+  // instead of reallocating as streamed detail grows the count.
+  private accumulatorCapacityHint = 0;
 
   display: SplatAccumulator;
   current: SplatAccumulator;
@@ -748,10 +755,12 @@ export class SparkRenderer extends THREE.Mesh {
       this.backTarget.dispose();
       this.backTarget = undefined;
     }
-    if (this.orderingTexture) {
-      this.orderingTexture.dispose();
-      this.orderingTexture = null;
+    for (const texture of this.orderingTextures) {
+      texture.dispose();
     }
+    this.orderingTextures = [];
+    this.orderingArrays = [];
+    this.orderingTexture = null;
 
     const accumulators = new Set<SplatAccumulator>();
     accumulators.add(this.display);
@@ -1104,6 +1113,7 @@ export class SparkRenderer extends THREE.Mesh {
         generators,
         globalEdits,
         lodInstances: this.enableLod ? this.lodInstances : undefined,
+        capacityHint: this.accumulatorCapacityHint,
       });
 
     // Meshes still loading contribute nothing this frame; request a render
@@ -1222,7 +1232,11 @@ export class SparkRenderer extends THREE.Mesh {
     const orderingMaxSplats = rows * 16384;
     this.maxSplats = Math.max(this.maxSplats, orderingMaxSplats);
 
-    const ordering = new Uint32Array(this.maxSplats);
+    const reusable = this.orderingArrays.pop();
+    const ordering =
+      reusable && reusable.length >= this.maxSplats
+        ? reusable
+        : new Uint32Array(this.maxSplats);
     const readback = Readback.ensureBuffer(maxSplats, this.readback32);
     this.readback32 = readback;
 
@@ -1257,39 +1271,39 @@ export class SparkRenderer extends THREE.Mesh {
 
     this.activeSplats = result.activeSplats;
 
-    if (this.orderingTexture) {
-      if (rows > this.orderingTexture.image.height) {
-        this.orderingTexture.dispose();
-        this.orderingTexture = null;
-      }
+    const sortedOrdering = result.ordering;
+    const activeRows = Math.max(1, Math.ceil(result.activeSplats / 16384));
+    let back = this.orderingTextures.find(
+      (texture) => texture !== this.orderingTexture,
+    );
+    if (back && back.image.height < rows) {
+      back.dispose();
+      this.orderingTextures.splice(this.orderingTextures.indexOf(back), 1);
+      back = undefined;
     }
-
-    if (!this.orderingTexture) {
-      // console.log(`Allocating orderingTexture: ${4096}x${rows}`);
-      const orderingTexture = new THREE.DataTexture(
-        result.ordering,
+    if (!back) {
+      back = new THREE.DataTexture(
+        null,
         4096,
         rows,
         THREE.RGBAIntegerFormat,
         THREE.UnsignedIntType,
       );
-      orderingTexture.internalFormat = "RGBA32UI";
-      orderingTexture.needsUpdate = true;
-      this.orderingTexture = orderingTexture;
-    } else {
-      const renderer = this.renderer;
-      if (!renderer.properties.has(this.orderingTexture)) {
-        this.orderingTexture.needsUpdate = true;
-      } else {
-        uploadU32DataTextureRows(
-          renderer,
-          this.orderingTexture,
-          4096,
-          rows,
-          result.ordering,
-        );
-      }
+      back.internalFormat = "RGBA32UI";
+      back.source.dataReady = false;
+      back.needsUpdate = true;
+      this.orderingTextures.push(back);
     }
+    this.renderer.initTexture(back);
+    uploadU32DataTextureRows(
+      this.renderer,
+      back,
+      4096,
+      activeRows,
+      sortedOrdering,
+    );
+    this.orderingTexture = back;
+    this.orderingArrays.push(sortedOrdering);
 
     // console.log(`Sorted (${this.minSortIntervalMs}) ${numSplats} splats in ${(performance.now() - now).toFixed(0)} ms`);
 
@@ -1394,6 +1408,18 @@ export class SparkRenderer extends THREE.Mesh {
           );
         }) as SplatMesh[]);
     const hasPaged = lodMeshes.some((mesh) => mesh.paged);
+    const lodTreeSplats = lodMeshes.reduce(
+      (sum, mesh) =>
+        sum +
+        (mesh.paged?.totalSplats ??
+          mesh.packedSplats?.lodSplats?.numSplats ??
+          mesh.extSplats?.lodSplats?.numSplats ??
+          0),
+      0,
+    );
+    this.accumulatorCapacityHint = Math.ceil(
+      Math.min(maxSplats, lodTreeSplats) * 1.05,
+    );
 
     if (this.lodMeshes.length !== lodMeshes.length) {
       this.lodDirty = true;
