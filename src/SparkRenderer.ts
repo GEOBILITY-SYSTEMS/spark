@@ -1573,10 +1573,8 @@ export class SparkRenderer extends THREE.Mesh {
       }
     }
 
+    // Pending tree updates travel with the next traversal.
     if (this.lodUpdates.length > 0) {
-      const lodUpdates = this.lodUpdates;
-      this.lodUpdates = [];
-      await worker.call("updateLodTrees", { ranges: lodUpdates });
       this.lodDirty = true;
     }
 
@@ -1715,6 +1713,15 @@ export class SparkRenderer extends THREE.Mesh {
       >,
     );
 
+    const raycast =
+      this.lodRaycast &&
+      performance.now() - this.lastLodRaycastTime >= this.lodRaycastIntervalMs;
+    if (raycast) {
+      this.lastLodRaycastTime = performance.now();
+    }
+    const lodTreeUpdates = this.lodUpdates;
+    this.lodUpdates = [];
+
     const traverseStart = performance.now();
     const result = await worker.call("traverseLodTrees", {
       maxSplats,
@@ -1722,20 +1729,19 @@ export class SparkRenderer extends THREE.Mesh {
       lastPixelLimit: this.lastPixelLimit,
       instances,
       traverseMode: this.lodTraverseMode,
+      lodTreeUpdates,
+      raycastSplats: raycast ? this.lodRaycast : undefined,
     });
     this.lastTraverseTime = performance.now() - traverseStart;
 
-    const { keyIndices, chunks, pixelLimit } = result;
+    const { keyIndices, chunks, pixelLimit, raycastIndices } = result;
     this.lastPixelLimit = pixelLimit;
-    const totalLodSplats = Object.values(keyIndices).reduce(
-      (sum, { numSplats }) => sum + numSplats,
-      0,
-    );
-    // console.log(
-    //   `traverseLodTrees in ${this.lastTraverseTime} ms, pixelLimit=${pixelLimit}, totalLodSplats=${totalLodSplats}`,
-    // );
 
     this.updateLodIndices(uuidToMesh, keyIndices);
+    for (const [uuid, countIndices] of Object.entries(raycastIndices ?? {})) {
+      const mesh = uuidToMesh.get(uuid) as SplatMesh;
+      mesh.raycastIndices = countIndices;
+    }
     // console.log("chunks.length =", chunks.length);
 
     if (this.pager) {
@@ -1781,33 +1787,6 @@ export class SparkRenderer extends THREE.Mesh {
       if (this.enableLodFetching) {
         this.pager.driveFetchers();
       }
-    }
-
-    if (
-      this.lodRaycast &&
-      performance.now() - this.lastLodRaycastTime >= this.lodRaycastIntervalMs
-    ) {
-      this.lastLodRaycastTime = performance.now();
-      const traverseStart = performance.now();
-      const result = await worker.call("traverseLodTrees", {
-        maxSplats: Math.min(this.lodRaycast, Math.round(totalLodSplats * 0.1)),
-        pixelScaleLimit,
-        instances,
-        traverseMode: this.lodTraverseMode,
-      });
-      const raycastTraverseTime = performance.now() - traverseStart;
-
-      const { keyIndices } = result;
-      const totalRaycastSplats = Object.values(keyIndices).reduce(
-        (sum, { numSplats }) => sum + numSplats,
-        0,
-      );
-      for (const [uuid, countIndices] of Object.entries(keyIndices)) {
-        const mesh = uuidToMesh.get(uuid) as SplatMesh;
-        mesh.raycastIndices = countIndices;
-        // console.log("Set raycast indices", uuid, countIndices.numSplats, countIndices.indices.length);
-      }
-      // console.log(`raycast traverse in ${raycastTraverseTime} ms, totalRaycastSplats=${totalRaycastSplats}`);
     }
   }
 

@@ -681,38 +681,42 @@ function disposeLodTree({ lodId }: { lodId: number }) {
   dispose_lod_tree(lodId);
 }
 
-function updateLodTrees({
-  ranges,
-}: {
-  ranges: {
-    lodId: number;
-    pageBase: number;
-    chunkBase: number;
-    count: number;
-    lodTreeData?: Uint32Array;
-  }[];
-}) {
+type LodTreeRange = {
+  lodId: number;
+  pageBase: number;
+  chunkBase: number;
+  count: number;
+  lodTreeData?: Uint32Array;
+};
+
+function updateLodTrees({ ranges }: { ranges: LodTreeRange[] }) {
   const lodIds = new Uint32Array(ranges.map(({ lodId }) => lodId));
   const pageBases = new Uint32Array(ranges.map(({ pageBase }) => pageBase));
   const chunkBases = new Uint32Array(ranges.map(({ chunkBase }) => chunkBase));
   const counts = new Uint32Array(ranges.map(({ count }) => count));
   const lodTreeData = ranges.map(({ lodTreeData }) => lodTreeData);
 
-  const result = update_lod_trees(
-    lodIds,
-    pageBases,
-    chunkBases,
-    counts,
-    lodTreeData,
-  );
+  update_lod_trees(lodIds, pageBases, chunkBases, counts, lodTreeData);
 }
 
+type InstanceIndices = Record<
+  string,
+  { lodId: number; numSplats: number; indices: Uint32Array }
+>;
+
+/**
+ * Applies pending tree updates, traverses, and optionally traverses again with
+ * a small budget for raycasting, all in one round trip: the main thread may be
+ * busy for tens of milliseconds before it handles each reply.
+ */
 function traverseLodTrees({
   maxSplats,
   pixelScaleLimit,
   lastPixelLimit,
   instances,
   traverseMode,
+  lodTreeUpdates,
+  raycastSplats,
 }: {
   maxSplats: number;
   pixelScaleLimit: number;
@@ -732,7 +736,13 @@ function traverseLodTrees({
     }
   >;
   traverseMode: "dynamic" | "standard";
+  lodTreeUpdates?: LodTreeRange[];
+  raycastSplats?: number;
 }) {
+  if (lodTreeUpdates && lodTreeUpdates.length > 0) {
+    updateLodTrees({ ranges: lodTreeUpdates });
+  }
+
   const keyInstances = Object.entries(instances);
   const lodIds = new Uint32Array(
     keyInstances.map(([_key, instance]) => instance.lodId),
@@ -768,45 +778,53 @@ function traverseLodTrees({
     traverseMode === "dynamic"
       ? dynamic_traverse_lod_trees
       : traverse_lod_trees;
-  const result = lodFunction(
-    maxSplats,
-    pixelScaleLimit,
-    lastPixelLimit,
-    lodIds,
-    rootPages,
-    viewToObjects,
-    lodScales,
-    behindFoveates,
-    coneFoveates,
-    coneFov0s,
-    coneFovs,
-  ) as {
-    instanceIndices: {
-      lodId: number;
-      numSplats: number;
-      indices: Uint32Array;
-    }[];
-    chunks: [number, number][];
-    pixelLimit?: number;
+  const traverse = (budget: number) => {
+    const result = lodFunction(
+      budget,
+      pixelScaleLimit,
+      lastPixelLimit,
+      lodIds,
+      rootPages,
+      viewToObjects,
+      lodScales,
+      behindFoveates,
+      coneFoveates,
+      coneFov0s,
+      coneFovs,
+    ) as {
+      instanceIndices: {
+        lodId: number;
+        numSplats: number;
+        indices: Uint32Array;
+      }[];
+      chunks: [number, number][];
+      pixelLimit?: number;
+    };
+    const keyIndices: InstanceIndices = {};
+    keyInstances.forEach(([key], index) => {
+      keyIndices[key] = result.instanceIndices[index];
+    });
+    return { ...result, keyIndices };
   };
-  const { instanceIndices, chunks, pixelLimit } = result;
 
-  const indices = keyInstances.reduce(
-    (indices, [key, _instance], index) => {
-      indices[key] = instanceIndices[index];
-      return indices;
-    },
-    {} as Record<
-      string,
-      { lodId: number; numSplats: number; indices: Uint32Array }
-    >,
-  );
-  // console.log(`traverseLodTrees: instanceIndices=${instanceIndices.length}`);
-  // console.log(`traverseLodTrees: chunks=${chunks.length}`, JSON.stringify(chunks));
+  const { keyIndices, chunks, pixelLimit } = traverse(maxSplats);
+
+  let raycastIndices: InstanceIndices | undefined;
+  if (raycastSplats) {
+    const totalSplats = Object.values(keyIndices).reduce(
+      (sum, { numSplats }) => sum + numSplats,
+      0,
+    );
+    raycastIndices = traverse(
+      Math.min(raycastSplats, Math.round(totalSplats * 0.1)),
+    ).keyIndices;
+  }
+
   return {
-    keyIndices: indices,
+    keyIndices,
     chunks,
     pixelLimit,
+    raycastIndices,
   };
 }
 
