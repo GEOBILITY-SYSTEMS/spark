@@ -68,12 +68,19 @@ const DEPTH_INFINITY_F32: u32 = 0x7f800000;
 const RADIX_BITS: u32 = 11;
 const RADIX_BASE: usize = 1 << RADIX_BITS;
 const RADIX_MASK: u32 = RADIX_BASE as u32 - 1;
-/// Two 11-bit digits. Positive f32 bit patterns order like their values, so
-/// keys are rebased onto the frame's depth range and the lowest bits dropped
-/// until the span fits. A depth range of 1:1000 still keeps ~19 bits of
-/// relative precision, far beyond what visible splat ordering needs, while
-/// the 2048-entry histograms stay in L1 cache.
-const KEY_BITS: u32 = 2 * RADIX_BITS;
+/// Positive f32 bit patterns order like their values, so depths are clamped
+/// to [2^-16, 2^24] and that span of bit patterns is scaled into two 11-bit
+/// digits. Every octave keeps ~2^17 steps (1e-5 relative depth precision),
+/// and a fixed range saves the pass that would find the frame's depth range.
+const DEPTH_MIN_BITS: u32 = 0x3780_0000;
+const DEPTH_MAX_BITS: u32 = 0x4b80_0000;
+const KEY_SHIFT: u32 = (32 - (DEPTH_MAX_BITS - DEPTH_MIN_BITS).leading_zeros()) - 2 * RADIX_BITS;
+
+/// Farthest first: larger depths map to smaller keys.
+#[inline(always)]
+fn depth_key(depth_bits: u32) -> u32 {
+    (DEPTH_MAX_BITS - depth_bits.clamp(DEPTH_MIN_BITS, DEPTH_MAX_BITS)) >> KEY_SHIFT
+}
 
 #[derive(Default)]
 pub struct Sort32Buffers {
@@ -81,10 +88,8 @@ pub struct Sort32Buffers {
     pub readback: Vec<u32>,
     /// output indices
     pub ordering: Vec<u32>,
-    /// scratch space for (reduced key << 32 | index) after the first pass
+    /// scratch space for (key << 32 | index) after the first pass
     pub scratch: Vec<u64>,
-    pub buckets_low: Vec<u32>,
-    pub buckets_high: Vec<u32>,
 }
 
 impl Sort32Buffers {
@@ -98,8 +103,6 @@ impl Sort32Buffers {
         if self.scratch.len() < max_splats {
             self.scratch.resize(max_splats, 0);
         }
-        self.buckets_low.resize(RADIX_BASE, 0);
-        self.buckets_high.resize(RADIX_BASE, 0);
     }
 }
 
@@ -121,48 +124,63 @@ pub fn sort32_internal(
     num_splats: usize,
 ) -> Result<u32, String> {
     buffers.ensure_size(max_splats);
-    let Sort32Buffers { readback, ordering, scratch, buckets_low, buckets_high } = buffers;
-    let keys = &readback[..num_splats];
+    let Sort32Buffers { readback, ordering, scratch } = buffers;
+    let depths = &readback[..num_splats];
 
-    let mut min_key = u32::MAX;
-    let mut max_key = 0u32;
-    for &key in keys {
-        if key < DEPTH_INFINITY_F32 {
-            min_key = min_key.min(key);
-            max_key = max_key.max(key);
+    // Consecutive splats often share a bucket; counting even and odd splats
+    // separately halves the chains of dependent increments.
+    let mut counts = vec![0u32; 4 * RADIX_BASE];
+    let (even, odd) = counts.split_at_mut(2 * RADIX_BASE);
+    let (low_even, high_even) = even.split_at_mut(RADIX_BASE);
+    let (low_odd, high_odd) = odd.split_at_mut(RADIX_BASE);
+    let pairs = depths.chunks_exact(2);
+    let last = pairs.remainder();
+    for pair in pairs {
+        if pair[0] < DEPTH_INFINITY_F32 {
+            let key = depth_key(pair[0]);
+            low_even[(key & RADIX_MASK) as usize] += 1;
+            high_even[(key >> RADIX_BITS) as usize] += 1;
+        }
+        if pair[1] < DEPTH_INFINITY_F32 {
+            let key = depth_key(pair[1]);
+            low_odd[(key & RADIX_MASK) as usize] += 1;
+            high_odd[(key >> RADIX_BITS) as usize] += 1;
         }
     }
-    if min_key > max_key {
-        return Ok(0);
-    }
-    let span_bits = 32 - (max_key - min_key).leading_zeros();
-    let shift = span_bits.saturating_sub(KEY_BITS);
-    let reduce = |key: u32| (max_key - key) >> shift;
-
-    buckets_low.fill(0);
-    buckets_high.fill(0);
-    for &key in keys {
-        if key < DEPTH_INFINITY_F32 {
-            let reduced = reduce(key);
-            buckets_low[(reduced & RADIX_MASK) as usize] += 1;
-            buckets_high[(reduced >> RADIX_BITS) as usize] += 1;
+    for &depth in last {
+        if depth < DEPTH_INFINITY_F32 {
+            let key = depth_key(depth);
+            low_even[(key & RADIX_MASK) as usize] += 1;
+            high_even[(key >> RADIX_BITS) as usize] += 1;
         }
     }
-    let active_splats = prefix_sum_exclusive(buckets_low);
-    prefix_sum_exclusive(buckets_high);
+    for (total, odd) in low_even.iter_mut().zip(low_odd.iter()) {
+        *total += odd;
+    }
+    for (total, odd) in high_even.iter_mut().zip(high_odd.iter()) {
+        *total += odd;
+    }
+    let low = low_even;
+    let high = high_even;
+    let active_splats = prefix_sum_exclusive(low);
+    prefix_sum_exclusive(high);
 
-    for (index, &key) in keys.iter().enumerate() {
-        if key < DEPTH_INFINITY_F32 {
-            let reduced = reduce(key);
-            let slot = &mut buckets_low[(reduced & RADIX_MASK) as usize];
-            scratch[*slot as usize] = ((reduced as u64) << 32) | index as u64;
+    let scratch = &mut scratch[..active_splats as usize];
+    for (index, &depth) in depths.iter().enumerate() {
+        if depth < DEPTH_INFINITY_F32 {
+            let key = depth_key(depth);
+            let slot = &mut low[(key & RADIX_MASK) as usize];
+            // SAFETY: the prefix sums hand out each slot below active_splats once.
+            unsafe { *scratch.get_unchecked_mut(*slot as usize) = ((key as u64) << 32) | index as u64 };
             *slot += 1;
         }
     }
 
-    for &entry in &scratch[..active_splats as usize] {
-        let slot = &mut buckets_high[(entry >> (32 + RADIX_BITS)) as usize];
-        ordering[*slot as usize] = entry as u32;
+    let ordering = &mut ordering[..active_splats as usize];
+    for &entry in scratch.iter() {
+        let slot = &mut high[((entry >> (32 + RADIX_BITS)) as u32 & RADIX_MASK) as usize];
+        // SAFETY: as above, for the high digit's prefix sums.
+        unsafe { *ordering.get_unchecked_mut(*slot as usize) = entry as u32 };
         *slot += 1;
     }
 
@@ -217,5 +235,21 @@ mod tests {
         check(vec![5.0f32.to_bits(); 100]);
         check(vec![DEPTH_INFINITY_F32; 10]);
         check(vec![]);
+    }
+
+    #[test]
+    fn clamps_depths_outside_the_key_range_to_the_ends() {
+        let depths = [1.0e-9f32, 3.0, 1.0e30, 0.0, 2.0e7, 5.0e-6, 3.0e7];
+        let mut buffers = Sort32Buffers::default();
+        buffers.ensure_size(depths.len());
+        for (slot, depth) in buffers.readback.iter_mut().zip(depths) {
+            *slot = depth.to_bits();
+        }
+        let active = sort32_internal(&mut buffers, depths.len(), depths.len()).unwrap() as usize;
+        assert_eq!(active, depths.len());
+        let order: Vec<f32> = buffers.ordering[..active].iter().map(|&i| depths[i as usize]).collect();
+        assert!(order[..3].iter().all(|&depth| depth >= 2.0e7), "far splats first: {order:?}");
+        assert_eq!(order[3], 3.0);
+        assert!(order[4..].iter().all(|&depth| depth < 1.0e-4), "near splats last: {order:?}");
     }
 }
