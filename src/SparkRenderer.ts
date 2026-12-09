@@ -19,7 +19,9 @@ import {
   isObjectVisible,
   isOculus,
   isVisionPro,
+  TRANSFER_CHUNK_BYTES,
   uploadU32DataTextureRows,
+  uploadU32DataTextureRowsChunked,
 } from "./utils";
 
 export interface SparkRendererOptions {
@@ -163,6 +165,26 @@ export interface SparkRendererOptions {
    * @default 0
    */
   minSortIntervalMs?: number;
+  /**
+   * When the view changes while a sort runs, regenerate splats for sorting:
+   * "ahead" once, timed to finish just before the running sort completes so
+   * the next sort starts right away; "never" only after the sort completes;
+   * "always" on every frame.
+   * @default "ahead"
+   */
+  regenerateDuringSort?: "ahead" | "never" | "always";
+  /**
+   * Maximum streamed LoD chunks paged in per frame. Chunks that arrive
+   * together are spread across frames instead of uploading in one frame.
+   * @default 4
+   */
+  lodPagesPerFrame?: number;
+  /**
+   * Update the LoD selection incrementally from the previous one (true) or
+   * traverse every LoD tree from the root on each update (false).
+   * @default true
+   */
+  lodIncremental?: boolean;
   /*
    * Flag to control whether LoD is enabled. @default true
    */
@@ -363,6 +385,9 @@ export class SparkRenderer extends THREE.Mesh {
 
   sortRadial: boolean;
   minSortIntervalMs: number;
+  regenerateDuringSort: "ahead" | "never" | "always";
+  lodPagesPerFrame: number;
+  lodIncremental: boolean;
 
   readonly timer: THREE.Timer;
   private readonly ownsTimer: boolean;
@@ -391,6 +416,14 @@ export class SparkRenderer extends THREE.Mesh {
   sorting = false;
   sortDirty = false;
   lastSortTime = 0;
+  // Smoothed sort and frame durations time the regenerate for the next sort.
+  private sortDurationMs = 0;
+  private frameIntervalMs = 0;
+  private lastUpdateTime = 0;
+  private regeneratedDuringSort = false;
+  // While a LoD result's pages and indices upload in pieces, generating would
+  // read pages refilled for the new selection through the old indices.
+  private lodApplying = false;
   sortWorker: SplatWorker | null = null;
   sortTimeoutId: ReturnType<typeof setTimeout> | undefined = undefined;
   sortedCenter = new THREE.Vector3().setScalar(Number.NEGATIVE_INFINITY);
@@ -553,6 +586,9 @@ export class SparkRenderer extends THREE.Mesh {
 
     this.sortRadial = options.sortRadial ?? true;
     this.minSortIntervalMs = options.minSortIntervalMs ?? 0;
+    this.regenerateDuringSort = options.regenerateDuringSort ?? "ahead";
+    this.lodPagesPerFrame = options.lodPagesPerFrame ?? 4;
+    this.lodIncremental = options.lodIncremental ?? true;
 
     this.enableLod = options.enableLod ?? true;
     // enableDriveLod defaults to true if enableLod is true, false otherwise
@@ -1082,6 +1118,16 @@ export class SparkRenderer extends THREE.Mesh {
       this.timer.update();
     }
 
+    const updateTime = performance.now();
+    if (this.lastUpdateTime > 0) {
+      this.frameIntervalMs = smooth(
+        this.frameIntervalMs,
+        Math.min(updateTime - this.lastUpdateTime, 100),
+      );
+    }
+    this.lastUpdateTime = updateTime;
+    this.pager?.beginFrame();
+
     const center = camera.getWorldPosition(new THREE.Vector3());
     const dir = camera.getWorldDirection(new THREE.Vector3());
 
@@ -1151,11 +1197,16 @@ export class SparkRenderer extends THREE.Mesh {
       autoUpdate &&
       this.sorting &&
       !mappingUpdated &&
-      version === this.current.version
+      version === this.current.version &&
+      !this.regenerateForNextSort(updateTime)
     ) {
       // Only the sort metric would change, and the running sort can't use a
-      // new generation: the frame after it finishes generates for the latest
-      // view instead of regenerating every splat on every frame until then.
+      // new generation, so regenerating every splat on every frame until it
+      // finishes would be wasted work.
+      doUpdate = false;
+    }
+
+    if (this.lodApplying) {
       doUpdate = false;
     }
 
@@ -1191,12 +1242,32 @@ export class SparkRenderer extends THREE.Mesh {
       this.current = next;
       this.sortDirty = true;
       this.setDirty();
+      if (this.sorting) {
+        this.regeneratedDuringSort = true;
+      }
     }
 
     if (this.enableDriveLod) {
       this.driveLod({ visibleGenerators, camera, scene });
     }
     await this.driveSort();
+  }
+
+  // Regenerating once, a frame before the running sort should finish, keeps
+  // the work of the next sort's generation and of the completed sort's upload
+  // in separate frames, and lets the next sort start as soon as this one ends.
+  private regenerateForNextSort(now: number) {
+    switch (this.regenerateDuringSort) {
+      case "always":
+        return true;
+      case "never":
+        return false;
+      default:
+        return (
+          !this.regeneratedDuringSort &&
+          now + this.frameIntervalMs >= this.lastSortTime + this.sortDurationMs
+        );
+    }
   }
 
   private driveSort(): Promise<void> {
@@ -1230,6 +1301,7 @@ export class SparkRenderer extends THREE.Mesh {
     this.sorting = true;
     this.sortDirty = false;
     this.lastSortTime = now;
+    this.regeneratedDuringSort = false;
 
     if (this.readPause > 0) {
       await new Promise((resolve) => setTimeout(resolve, this.readPause));
@@ -1282,8 +1354,7 @@ export class SparkRenderer extends THREE.Mesh {
     if (this.closing) return;
 
     this.readback32 = result.readback;
-
-    this.activeSplats = result.activeSplats;
+    this.sortDurationMs = smooth(this.sortDurationMs, performance.now() - now);
 
     const sortedOrdering = result.ordering;
     const activeRows = Math.max(1, Math.ceil(result.activeSplats / 16384));
@@ -1309,13 +1380,18 @@ export class SparkRenderer extends THREE.Mesh {
       this.orderingTextures.push(back);
     }
     this.renderer.initTexture(back);
-    uploadU32DataTextureRows(
+    await uploadU32DataTextureRowsChunked(
       this.renderer,
       back,
       4096,
       activeRows,
       sortedOrdering,
+      () => !this.closing,
     );
+    if (this.closing) return;
+    // Drawing reads activeSplats rows of the ordering texture, so both change
+    // together.
+    this.activeSplats = result.activeSplats;
     this.orderingTexture = back;
     this.orderingArrays.push(sortedOrdering);
 
@@ -1530,6 +1606,7 @@ export class SparkRenderer extends THREE.Mesh {
         extSplats: this.pagedExtSplats,
         maxSplats: this.maxPagedSplats,
         numFetchers: this.numLodFetchers,
+        pagesPerFrame: this.lodPagesPerFrame,
         onUpdate: () => this.setDirty(),
       });
 
@@ -1745,13 +1822,22 @@ export class SparkRenderer extends THREE.Mesh {
       traverseMode: this.lodTraverseMode,
       lodTreeUpdates,
       raycastSplats: raycast ? this.lodRaycast : undefined,
+      incremental: this.lodIncremental,
     });
     this.lastTraverseTime = performance.now() - traverseStart;
 
     const { keyIndices, chunks, pixelLimit, raycastIndices } = result;
     this.lastPixelLimit = pixelLimit;
 
-    this.updateLodIndices(uuidToMesh, keyIndices);
+    this.lodApplying = true;
+    try {
+      await this.pager?.processUploadsChunked();
+      await this.updateLodIndices(uuidToMesh, keyIndices);
+    } finally {
+      this.lodApplying = false;
+      this.setDirty();
+    }
+    if (this.closing) return;
     for (const [uuid, countIndices] of Object.entries(raycastIndices ?? {})) {
       const mesh = uuidToMesh.get(uuid) as SplatMesh;
       mesh.raycastIndices = countIndices;
@@ -1759,8 +1845,6 @@ export class SparkRenderer extends THREE.Mesh {
     // console.log("chunks.length =", chunks.length);
 
     if (this.pager) {
-      this.pager.processUploads();
-
       const pagedMeshes = lodMeshes
         .map((mesh) => {
           if (!mesh.paged || !this.pager) {
@@ -1850,7 +1934,7 @@ export class SparkRenderer extends THREE.Mesh {
     }
   }
 
-  private updateLodIndices(
+  private async updateLodIndices(
     uuidToMesh: Map<string, SplatMesh>,
     keyIndices: Record<
       string,
@@ -1863,7 +1947,19 @@ export class SparkRenderer extends THREE.Mesh {
       const mesh = uuidToMesh.get(uuid) as SplatMesh;
 
       if (mesh.paged) {
-        mesh.paged.update(numSplats, indices);
+        const paged = mesh.paged;
+        // Hidden too long or removed meanwhile: its pages may belong to other
+        // splats now.
+        const applied = await paged.updateChunked(
+          numSplats,
+          indices,
+          () =>
+            !this.closing &&
+            this.pager?.splatsChunkToPage.has(paged) === true,
+        );
+        if (!applied) {
+          continue;
+        }
         // console.log("*** paged.update", lodId, numSplats, indices.slice(0, 5).join(","));
       } else {
         let instance = this.lodInstances.get(mesh);
@@ -1946,6 +2042,12 @@ export class SparkRenderer extends THREE.Mesh {
     let baseIndex = 0;
     const promises = [];
 
+    // Each read completes in its own task, so reading in pieces keeps any
+    // single task short.
+    const rowsPerRead = Math.max(
+      1,
+      Math.floor(TRANSFER_CHUNK_BYTES / (SPLAT_TEX_WIDTH * 4)),
+    );
     while (baseIndex < numSplats) {
       const layer = Math.floor(baseIndex / layerSize);
       const layerBase = layer * layerSize;
@@ -1953,26 +2055,27 @@ export class SparkRenderer extends THREE.Mesh {
         SPLAT_TEX_HEIGHT,
         Math.ceil((numSplats - layerBase) / SPLAT_TEX_WIDTH),
       );
-
-      // Compute the subarray that this layer of readback corresponds to
-      const readbackSize = SPLAT_TEX_WIDTH * layerYEnd * 4;
-      const subReadback = readbackUint8.subarray(
-        layerBase * 4,
-        layerBase * 4 + readbackSize,
-      );
       renderer.setRenderTarget(current.target, layer);
 
-      const promise = renderer.readRenderTargetPixelsAsync(
-        current.target,
-        0,
-        0,
-        SPLAT_TEX_WIDTH,
-        layerYEnd,
-        subReadback,
-        undefined,
-        current.extSplats ? 2 : 1,
-      );
-      promises.push(promise);
+      for (let y = 0; y < layerYEnd; y += rowsPerRead) {
+        const rows = Math.min(rowsPerRead, layerYEnd - y);
+        const offset = (layerBase + y * SPLAT_TEX_WIDTH) * 4;
+        const subReadback = readbackUint8.subarray(
+          offset,
+          offset + SPLAT_TEX_WIDTH * rows * 4,
+        );
+        const promise = renderer.readRenderTargetPixelsAsync(
+          current.target,
+          0,
+          y,
+          SPLAT_TEX_WIDTH,
+          rows,
+          subReadback,
+          undefined,
+          current.extSplats ? 2 : 1,
+        );
+        promises.push(promise);
+      }
 
       if (this.flushAfterRead) {
         const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -2368,4 +2471,8 @@ function isObjectInScene(object: THREE.Object3D, scene: THREE.Scene) {
     current = current.parent;
   }
   return false;
+}
+
+function smooth(average: number, sample: number) {
+  return average === 0 ? sample : average + 0.25 * (sample - average);
 }

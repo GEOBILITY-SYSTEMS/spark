@@ -717,6 +717,7 @@ function traverseLodTrees({
   traverseMode,
   lodTreeUpdates,
   raycastSplats,
+  incremental = true,
 }: {
   maxSplats: number;
   pixelScaleLimit: number;
@@ -738,6 +739,7 @@ function traverseLodTrees({
   traverseMode: "dynamic" | "standard";
   lodTreeUpdates?: LodTreeRange[];
   raycastSplats?: number;
+  incremental?: boolean;
 }) {
   if (lodTreeUpdates && lodTreeUpdates.length > 0) {
     updateLodTrees({ ranges: lodTreeUpdates });
@@ -810,7 +812,7 @@ function traverseLodTrees({
     return { ...result, keyIndices };
   };
 
-  const { keyIndices, chunks, pixelLimit } = traverse(maxSplats, true);
+  const { keyIndices, chunks, pixelLimit } = traverse(maxSplats, incremental);
 
   let raycastIndices: InstanceIndices | undefined;
   if (raycastSplats) {

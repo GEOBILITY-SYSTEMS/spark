@@ -1,7 +1,7 @@
 import type * as THREE from "three";
 import { expect, test, vi } from "vitest";
 import { SplatFileType } from "../../src/defines";
-import { PagedSplats, type SplatPager } from "../../src/SplatPager";
+import { PagedSplats, SplatPager } from "../../src/SplatPager";
 
 function createPagedSplats() {
   const gl = {
@@ -71,4 +71,72 @@ test("LoD index textures grow with headroom and are released on dispose", () => 
   expect(disposeGrown).toHaveBeenCalledTimes(1);
   expect(disposeCurrent).toHaveBeenCalledTimes(1);
   expect(paged.indices.length).toBe(0);
+});
+
+test("An empty LoD selection uploads no index rows", () => {
+  const { paged, gl } = createPagedSplats();
+  paged.update(0, new Uint32Array(0));
+  expect(paged.numSplats).toBe(0);
+  expect(gl.texSubImage2D).not.toHaveBeenCalled();
+});
+
+test("Fetched chunks page in at most pagesPerFrame per frame and upload right away", () => {
+  const renderer = {
+    initTexture: vi.fn(),
+  } as unknown as THREE.WebGLRenderer;
+  const onUpdate = vi.fn();
+  const pager = new SplatPager({
+    renderer,
+    maxSplats: 8 * 65536,
+    pagesPerFrame: 2,
+    onUpdate,
+  });
+  const splats = {} as PagedSplats;
+  const fetched = (pager as unknown as { fetched: unknown[] }).fetched;
+  for (let chunk = 0; chunk < 5; chunk++) {
+    fetched.push({
+      splats,
+      chunk,
+      data: {
+        numSplats: 65536,
+        packedArray: new Uint32Array(65536 * 4),
+        extra: {},
+      },
+    });
+  }
+  vi.mocked(renderer.initTexture).mockClear();
+
+  pager.beginFrame();
+  expect(pager.lodTreeUpdates).toHaveLength(2);
+  expect(onUpdate).toHaveBeenCalled();
+  expect(renderer.initTexture).toHaveBeenCalledWith(pager.packedTexture.value);
+
+  pager.beginFrame();
+  expect(pager.lodTreeUpdates).toHaveLength(4);
+  pager.beginFrame();
+  expect(pager.lodTreeUpdates).toHaveLength(5);
+  expect(pager.isPending()).toBe(true);
+  pager.consumeLodTreeUpdates();
+  expect(pager.isPending()).toBe(false);
+});
+
+test("Chunked LoD index updates upload in pieces and apply only while current", async () => {
+  const { paged, gl } = createPagedSplats();
+  const rows = 200;
+  const indices = new Uint32Array(rows * 16384);
+  expect(await paged.updateChunked(rows * 16384, indices)).toBe(true);
+  const calls = gl.texSubImage2D.mock.calls;
+  expect(calls.length).toBeGreaterThan(1);
+  expect(calls.reduce((sum, call) => sum + call[5], 0)).toBe(rows);
+  expect(calls[1][3]).toBe(calls[0][5]);
+  expect(calls[1][9]).toBe(calls[0][5] * 4096 * 4);
+  expect(paged.indices).toBe(indices);
+
+  const shown = paged.dynoIndices.value;
+  const stale = new Uint32Array(rows * 16384);
+  expect(await paged.updateChunked(rows * 16384, stale, () => false)).toBe(
+    false,
+  );
+  expect(paged.indices).toBe(indices);
+  expect(paged.dynoIndices.value).toBe(shown);
 });

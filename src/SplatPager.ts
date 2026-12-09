@@ -24,6 +24,8 @@ import {
   removeWhere,
   unpackSplat,
   uploadU32DataTextureRows,
+  uploadU32DataTextureRowsChunked,
+  yieldTask,
 } from "./utils";
 import * as wasm from "./wasm";
 
@@ -349,15 +351,59 @@ export class PagedSplats implements SplatSource {
   }
 
   update(numSplats: number, indices: Uint32Array) {
-    if (!this.pager) {
-      throw new Error("PagedSplats.pager not set");
+    const usedRows = Math.ceil(numSplats / 16384);
+    const { renderer, texture } = this.backIndicesTexture(usedRows);
+    if (usedRows > 0) {
+      uploadU32DataTextureRows(renderer, texture, 4096, usedRows, indices);
     }
+    this.commitIndices(numSplats, indices, texture);
+  }
 
-    const renderer = this.pager.renderer;
+  /**
+   * Like `update`, but uploads in pieces in separate tasks. The previous
+   * selection stays in use until the upload completes. Returns false, without
+   * applying the selection, if the splats were disposed or `isCurrent` turned
+   * false meanwhile.
+   */
+  async updateChunked(
+    numSplats: number,
+    indices: Uint32Array,
+    isCurrent: () => boolean = () => true,
+  ) {
+    const usedRows = Math.ceil(numSplats / 16384);
+    const { renderer, texture } = this.backIndicesTexture(usedRows);
+    const uploaded = await uploadU32DataTextureRowsChunked(
+      renderer,
+      texture,
+      4096,
+      usedRows,
+      indices,
+      () => this.indicesTextures.includes(texture) && isCurrent(),
+    );
+    if (uploaded && isCurrent()) {
+      this.commitIndices(numSplats, indices, texture);
+    }
+    return uploaded;
+  }
+
+  private commitIndices(
+    numSplats: number,
+    indices: Uint32Array,
+    texture: THREE.DataTexture,
+  ) {
     this.numSplats = numSplats;
     this.dynoNumSplats.value = this.numSplats;
     this.indices = indices;
-    const rows = Math.max(1, Math.ceil(numSplats / 16384));
+    this.dynoIndices.value = texture;
+  }
+
+  /** The index texture not in use, with room for `usedRows` rows. */
+  private backIndicesTexture(usedRows: number) {
+    if (!this.pager) {
+      throw new Error("PagedSplats.pager not set");
+    }
+    const renderer = this.pager.renderer;
+    const rows = Math.max(1, usedRows);
 
     let texture = this.indicesTextures.find(
       (candidate) => candidate !== this.dynoIndices.value,
@@ -384,8 +430,7 @@ export class PagedSplats implements SplatSource {
       this.indicesTextures.push(texture);
     }
     renderer.initTexture(texture);
-    uploadU32DataTextureRows(renderer, texture, 4096, rows, indices);
-    this.dynoIndices.value = texture;
+    return { renderer, texture };
   }
 
   prepareFetchSplat() {}
@@ -530,6 +575,11 @@ export interface SplatPagerOptions {
    */
   numFetchers?: number;
   /**
+   * Maximum fetched chunks paged in between two `beginFrame` calls.
+   * @default Infinity
+   */
+  pagesPerFrame?: number;
+  /**
    * Called after each chunk fetch attempt settles (success or failure);
    * a render is needed to page in the chunk or retry.
    */
@@ -557,8 +607,10 @@ export class SplatPager {
 
   autoDrive: boolean;
   numFetchers: number;
+  pagesPerFrame: number;
   onUpdate?: () => void;
   fetchPause = 0;
+  private framePages = 0;
 
   splatsChunkToPage: Map<
     PagedSplats,
@@ -643,6 +695,7 @@ export class SplatPager {
 
     this.autoDrive = options.autoDrive ?? true;
     this.numFetchers = options.numFetchers ?? 3;
+    this.pagesPerFrame = options.pagesPerFrame ?? Number.POSITIVE_INFINITY;
     this.onUpdate = options.onUpdate;
 
     this.splatsChunkToPage = new Map();
@@ -1206,9 +1259,24 @@ export class SplatPager {
     return page;
   }
 
+  /**
+   * Starts a new frame's paging budget and pages in chunks that waited for it.
+   */
+  beginFrame() {
+    this.framePages = 0;
+    if (this.fetched.length > 0) {
+      this.processFetched();
+    }
+  }
+
   private processFetched() {
     const now = performance.now();
-    while (true) {
+    while (this.fetched.length > 0) {
+      if (this.framePages >= this.pagesPerFrame) {
+        // Request the frame that continues paging in the rest.
+        this.onUpdate?.();
+        break;
+      }
       const fetched = this.fetched.shift();
       if (!fetched) {
         break;
@@ -1224,10 +1292,11 @@ export class SplatPager {
         page = this.allocateFreeable();
         if (page === undefined) {
           // No pages available, stop for now
-          return;
+          break;
         }
       }
 
+      this.framePages += 1;
       this.insertSplatsChunkPage(splats, chunk, page, now);
       const { numSplats, extra } = data;
       this.lodTreeUpdates.push({
@@ -1286,6 +1355,21 @@ export class SplatPager {
         }
       }
     }
+    this.flushUploads();
+  }
+
+  // Three.js uploads marked layers when a pass first binds the texture, which
+  // would stack every upload since the last generate into that frame.
+  private flushUploads() {
+    for (const { value } of [
+      this.packedTexture,
+      this.extTexture,
+      ...this.shTextures,
+    ]) {
+      if (value.layerUpdates.size > 0) {
+        this.renderer.initTexture(value);
+      }
+    }
   }
 
   processUploads() {
@@ -1296,6 +1380,24 @@ export class SplatPager {
       }
       const { page, numSplats, packedArray, extArray, shArrays } = upload;
       this.uploadPage(page, packedArray, shArrays, extArray);
+    }
+    this.flushUploads();
+  }
+
+  /** Like `processUploads`, but one page per task. */
+  async processUploadsChunked() {
+    let first = true;
+    while (this.readyUploads.length > 0) {
+      if (!first) {
+        await yieldTask();
+      }
+      first = false;
+      const upload = this.readyUploads.shift();
+      if (upload) {
+        const { page, packedArray, extArray, shArrays } = upload;
+        this.uploadPage(page, packedArray, shArrays, extArray);
+        this.flushUploads();
+      }
     }
   }
 
