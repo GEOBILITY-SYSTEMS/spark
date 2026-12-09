@@ -244,3 +244,25 @@ test("Fetching pauses while decoded chunks wait for frames", () => {
   full.beginFrame();
   expect(splats.fetchDecodeChunk).toHaveBeenCalledTimes(1);
 });
+
+test("Standalone paged splats upload their indices again after a context restore", () => {
+  const { paged, gl } = createPagedSplats();
+  const renderer = paged.pager?.renderer as unknown as {
+    domElement: EventTarget;
+    initTexture: ReturnType<typeof vi.fn>;
+  };
+  renderer.domElement = new EventTarget();
+  paged.update(1, new Uint32Array([30]));
+  gl.texSubImage2D.mockClear();
+  renderer.initTexture.mockClear();
+
+  renderer.domElement.dispatchEvent(new Event("webglcontextrestored"));
+  expect(renderer.initTexture).toHaveBeenCalledWith(paged.dynoIndices.value);
+  expect(gl.texSubImage2D).toHaveBeenCalledTimes(1);
+  expect((gl.texSubImage2D.mock.calls[0][8] as Uint32Array)[0]).toBe(30);
+
+  paged.dispose();
+  gl.texSubImage2D.mockClear();
+  renderer.domElement.dispatchEvent(new Event("webglcontextrestored"));
+  expect(gl.texSubImage2D).not.toHaveBeenCalled();
+});

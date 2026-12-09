@@ -73,6 +73,9 @@ export class PagedSplats implements SplatSource {
   private indicesTextures: THREE.DataTexture[] = [];
   // Identifies the latest update, so an older chunked one can't commit over it.
   private updateId = 0;
+  // Canvas listened on for context restores, which the indices texture
+  // doesn't survive since it has no CPU data.
+  private restoreTarget?: EventTarget;
   rgbMinMaxLnScaleMinMax: dyno.DynoVec4<
     THREE.Vector4,
     "rgbMinMaxLnScaleMinMax"
@@ -125,6 +128,11 @@ export class PagedSplats implements SplatSource {
   }
 
   dispose() {
+    this.restoreTarget?.removeEventListener(
+      "webglcontextrestored",
+      this.restoreIndices,
+    );
+    this.restoreTarget = undefined;
     for (const texture of this.indicesTextures) {
       texture.dispose();
     }
@@ -398,8 +406,11 @@ export class PagedSplats implements SplatSource {
     return true;
   }
 
-  /** Uploads the current indices again, after the WebGL context was restored. */
-  restoreIndices() {
+  /**
+   * Uploads the current indices again. Runs on `webglcontextrestored`, after
+   * Three.js' own handler, which was added first.
+   */
+  restoreIndices = () => {
     const texture = this.dynoIndices.value;
     const usedRows = Math.ceil(this.numSplats / 16384);
     if (!this.pager || !this.indicesTextures.includes(texture) || !usedRows) {
@@ -408,7 +419,7 @@ export class PagedSplats implements SplatSource {
     const renderer = this.pager.renderer;
     renderer.initTexture(texture);
     uploadU32DataTextureRows(renderer, texture, 4096, usedRows, this.indices);
-  }
+  };
 
   private commitIndices(
     numSplats: number,
@@ -419,6 +430,15 @@ export class PagedSplats implements SplatSource {
     this.dynoNumSplats.value = this.numSplats;
     this.indices = indices;
     this.dynoIndices.value = texture;
+    const canvas = this.pager?.renderer.domElement;
+    if (canvas && canvas !== this.restoreTarget) {
+      this.restoreTarget?.removeEventListener(
+        "webglcontextrestored",
+        this.restoreIndices,
+      );
+      canvas.addEventListener("webglcontextrestored", this.restoreIndices);
+      this.restoreTarget = canvas;
+    }
   }
 
   /** The index texture not in use, with room for `usedRows` rows. */

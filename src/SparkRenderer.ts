@@ -461,8 +461,9 @@ export class SparkRenderer extends THREE.Mesh {
   lodRaycast?: number;
   lodRaycastIntervalMs: number;
   lastLodRaycastTime = 0;
-  // Pages changed since the last raycast traversal, so the cached raycast
-  // indices may point into pages that now hold other chunks.
+  // A LoD update skipped the raycast traversal for its interval, so the
+  // cached raycast indices may be for an older view or point into pages that
+  // now hold other chunks.
   private raycastStale = false;
 
   lodWorker: SplatWorker | null = null;
@@ -694,14 +695,11 @@ export class SparkRenderer extends THREE.Mesh {
     SparkRenderer.liveRenderers.add(this);
   }
 
-  // Three.js recreates textures from their CPU data, but the paged indices
-  // and the ordering upload without one, and accumulators lose their
-  // contents. Three.js' own handler runs first, as it was added first.
+  // Three.js recreates textures from their CPU data, but the ordering
+  // uploads without one and accumulators lose their contents, so generate
+  // and sort again. Paged indices restore themselves.
   private onContextRestored = () => {
     if (this.closing) return;
-    for (const { mesh } of this.lodMeshes) {
-      mesh.paged?.restoreIndices();
-    }
     this.sortedCenter.setScalar(Number.NEGATIVE_INFINITY);
     this.setDirty();
   };
@@ -1872,7 +1870,7 @@ export class SparkRenderer extends THREE.Mesh {
     }
     const lodTreeUpdates = this.lodUpdates;
     this.lodUpdates = [];
-    if (this.lodRaycast && !raycast && lodTreeUpdates.length > 0) {
+    if (this.lodRaycast && !raycast) {
       // Refresh the raycast indices once the interval allows, even if the
       // LoD has settled by then.
       if (!this.raycastStale) {
