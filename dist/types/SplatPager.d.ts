@@ -37,6 +37,7 @@ export declare class PagedSplats implements SplatSource {
     indices: Uint32Array;
     private indicesTextures;
     private updateId;
+    private restoreTarget?;
     rgbMinMaxLnScaleMinMax: dyno.DynoVec4<THREE.Vector4, "rgbMinMaxLnScaleMinMax">;
     lodOpacity: dyno.DynoBool<"lodOpacity">;
     dynoNumSh: dyno.DynoInt<"numSh">;
@@ -61,8 +62,11 @@ export declare class PagedSplats implements SplatSource {
      * started, or `isCurrent` turned false meanwhile.
      */
     updateChunked(numSplats: number, indices: Uint32Array, isCurrent?: () => boolean): Promise<boolean>;
-    /** Uploads the current indices again, after the WebGL context was restored. */
-    restoreIndices(): void;
+    /**
+     * Uploads the current indices again. Runs on `webglcontextrestored`, after
+     * Three.js' own handler, which was added first.
+     */
+    restoreIndices: () => void;
     private commitIndices;
     /** The index texture not in use, with room for `usedRows` rows. */
     private backIndicesTexture;

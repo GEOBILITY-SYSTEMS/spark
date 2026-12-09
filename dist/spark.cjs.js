@@ -9725,6 +9725,14 @@ var PagedSplats = class {
 		this.indicesTextures = [];
 		this.updateId = 0;
 		this.abortController = new AbortController();
+		this.restoreIndices = () => {
+			const texture = this.dynoIndices.value;
+			const usedRows = Math.ceil(this.numSplats / 16384);
+			if (!this.pager || !this.indicesTextures.includes(texture) || !usedRows) return;
+			const renderer = this.pager.renderer;
+			renderer.initTexture(texture);
+			uploadU32DataTextureRows(renderer, texture, 4096, usedRows, this.indices);
+		};
 		this.pager = options.pager;
 		this.rootUrl = options.rootUrl ?? "";
 		this.requestHeader = options.requestHeader;
@@ -9746,6 +9754,8 @@ var PagedSplats = class {
 		if (this.fileType === SplatFileType.RAD) this.radMetaPromise = this.getRadMeta();
 	}
 	dispose() {
+		this.restoreTarget?.removeEventListener("webglcontextrestored", this.restoreIndices);
+		this.restoreTarget = void 0;
 		for (const texture of this.indicesTextures) texture.dispose();
 		this.indicesTextures = [];
 		this.dynoIndices.value = SplatPager.emptyIndicesTexture;
@@ -9907,20 +9917,17 @@ var PagedSplats = class {
 		this.commitIndices(numSplats, indices, texture);
 		return true;
 	}
-	/** Uploads the current indices again, after the WebGL context was restored. */
-	restoreIndices() {
-		const texture = this.dynoIndices.value;
-		const usedRows = Math.ceil(this.numSplats / 16384);
-		if (!this.pager || !this.indicesTextures.includes(texture) || !usedRows) return;
-		const renderer = this.pager.renderer;
-		renderer.initTexture(texture);
-		uploadU32DataTextureRows(renderer, texture, 4096, usedRows, this.indices);
-	}
 	commitIndices(numSplats, indices, texture) {
 		this.numSplats = numSplats;
 		this.dynoNumSplats.value = this.numSplats;
 		this.indices = indices;
 		this.dynoIndices.value = texture;
+		const canvas = this.pager?.renderer.domElement;
+		if (canvas && canvas !== this.restoreTarget) {
+			this.restoreTarget?.removeEventListener("webglcontextrestored", this.restoreIndices);
+			canvas.addEventListener("webglcontextrestored", this.restoreIndices);
+			this.restoreTarget = canvas;
+		}
 	}
 	/** The index texture not in use, with room for `usedRows` rows. */
 	backIndicesTexture(usedRows) {
@@ -12402,7 +12409,6 @@ var SparkRenderer = class SparkRenderer extends three.Mesh {
 		this.pendingLod = Promise.resolve();
 		this.onContextRestored = () => {
 			if (this.closing) return;
-			for (const { mesh } of this.lodMeshes) mesh.paged?.restoreIndices();
 			this.sortedCenter.setScalar(Number.NEGATIVE_INFINITY);
 			this.setDirty();
 		};
@@ -13106,7 +13112,7 @@ var SparkRenderer = class SparkRenderer extends three.Mesh {
 		}
 		const lodTreeUpdates = this.lodUpdates;
 		this.lodUpdates = [];
-		if (this.lodRaycast && !raycast && lodTreeUpdates.length > 0) {
+		if (this.lodRaycast && !raycast) {
 			if (!this.raycastStale) {
 				const wait = this.lastLodRaycastTime + this.lodRaycastIntervalMs - performance.now();
 				setTimeout(() => this.setDirty(), Math.max(0, wait));
