@@ -152,9 +152,12 @@ export class SplatAccumulator {
     }
     // Streaming LoD grows the splat count on nearly every update, and the
     // first generate into a fresh target pays for zero-initializing all of it
-    // (over 100 ms at 8M splats). Allocate for the expected LoD capacity up
-    // front, and otherwise grow geometrically (bounded by one layer), so a
-    // load reallocates each accumulator only once or twice.
+    // (over 100 ms at 8M splats). Small targets grow geometrically (bounded by
+    // one layer), which is cheap at their size. Once the selection reaches a
+    // quarter of the expected LoD capacity, allocate all of it, so a large
+    // target is reallocated once rather than at every doubling, without
+    // reserving it for views that never need that much.
+    const hint = (maxSplats ?? 1) * 4 >= capacityHint ? capacityHint : 0;
     const grown = this.target
       ? Math.min(
           this.maxSplats * 2,
@@ -166,7 +169,7 @@ export class SplatAccumulator {
     // The packed Gsplats are stored in a 2D array texture of max size
     // 2048 x 2048 x 2048, one RGBA32UI pixel = 4 uint32 = one Gsplat
     const textureSize = getTextureSize(
-      Math.max(maxSplats ?? 1, capacityHint, grown),
+      Math.max(maxSplats ?? 1, hint, grown),
     );
     const { width, height, depth } = textureSize;
     this.maxSplats = textureSize.maxSplats;
