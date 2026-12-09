@@ -142,10 +142,52 @@ struct FrontierEntry {
     child_count: u16,
 }
 
+/// Reports each (lod id, chunk) pair once per traversal. A mark holds the
+/// epoch of the traversal that last reported its chunk, so starting a
+/// traversal clears nothing and each report is O(1).
 #[derive(Default)]
-struct TouchedChunks {
-    lod_id: u32,
-    marks: Vec<u32>,
+pub(crate) struct ChunkMarks {
+    tables: Vec<(u32, Vec<u32>)>,
+    epoch: u32,
+}
+
+impl ChunkMarks {
+    /// Starts a traversal and returns the table index of each instance.
+    pub(crate) fn begin(&mut self, instances: &[LodTraverseInstance]) -> Vec<usize> {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            for (_, marks) in self.tables.iter_mut() {
+                marks.fill(0);
+            }
+            self.epoch = 1;
+        }
+        self.tables.retain(|&(lod_id, _)| instances.iter().any(|instance| instance.lod_id == lod_id));
+        instances
+            .iter()
+            .map(|instance| match self.tables.iter().position(|&(lod_id, _)| lod_id == instance.lod_id) {
+                Some(table) => table,
+                None => {
+                    self.tables.push((instance.lod_id, Vec::new()));
+                    self.tables.len() - 1
+                }
+            })
+            .collect()
+    }
+
+    /// Appends the chunk to `touched` unless this traversal reported it already.
+    #[inline]
+    pub(crate) fn touch(&mut self, table: usize, chunk: u32, touched: &mut Vec<(u32, u32)>) {
+        let epoch = self.epoch;
+        let (lod_id, marks) = &mut self.tables[table];
+        let chunk_index = chunk as usize;
+        if chunk_index >= marks.len() {
+            marks.resize(chunk_index + 1, 0);
+        }
+        if marks[chunk_index] != epoch {
+            marks[chunk_index] = epoch;
+            touched.push((*lod_id, chunk));
+        }
+    }
 }
 
 pub struct LodTraverser {
@@ -154,8 +196,7 @@ pub struct LodTraverser {
     pub outputs: Vec<Vec<u32>>,
     /// (lod id, chunk) of every chunk the traversal wanted, in priority order.
     pub touched: Vec<(u32, u32)>,
-    touched_chunks: Vec<TouchedChunks>,
-    epoch: u32,
+    chunk_marks: ChunkMarks,
 }
 
 impl Default for LodTraverser {
@@ -170,18 +211,7 @@ impl LodTraverser {
             buckets: (0..NUM_BUCKETS).map(|_| Vec::new()).collect(),
             outputs: Vec::new(),
             touched: Vec::new(),
-            touched_chunks: Vec::new(),
-            epoch: 0,
-        }
-    }
-
-    fn touched_table(&mut self, lod_id: u32) -> usize {
-        match self.touched_chunks.iter().position(|table| table.lod_id == lod_id) {
-            Some(index) => index,
-            None => {
-                self.touched_chunks.push(TouchedChunks { lod_id, marks: Vec::new() });
-                self.touched_chunks.len() - 1
-            }
+            chunk_marks: ChunkMarks::default(),
         }
     }
 
@@ -191,15 +221,6 @@ impl LodTraverser {
         max_splats: usize,
         pixel_scale_limit: f32,
     ) -> LodTraverseStats {
-        self.epoch = self.epoch.wrapping_add(1);
-        if self.epoch == 0 {
-            for table in self.touched_chunks.iter_mut() {
-                table.marks.fill(0);
-            }
-            self.epoch = 1;
-        }
-        let epoch = self.epoch;
-
         self.outputs.resize_with(instances.len(), Vec::new);
         self.outputs.truncate(instances.len());
         for output in self.outputs.iter_mut() {
@@ -213,22 +234,10 @@ impl LodTraverser {
             bucket.clear();
         }
 
-        self.touched_chunks.retain(|table| instances.iter().any(|instance| instance.lod_id == table.lod_id));
-        let table_of_instance: Vec<usize> =
-            instances.iter().map(|instance| self.touched_table(instance.lod_id)).collect();
+        let table_of_instance = self.chunk_marks.begin(instances);
 
-        let Self { buckets, outputs, touched, touched_chunks, .. } = self;
-        let mut touch = |table: usize, chunk: u32| {
-            let TouchedChunks { lod_id, marks } = &mut touched_chunks[table];
-            let chunk_index = chunk as usize;
-            if chunk_index >= marks.len() {
-                marks.resize(chunk_index + 1, 0);
-            }
-            if marks[chunk_index] != epoch {
-                marks[chunk_index] = epoch;
-                touched.push((*lod_id, chunk));
-            }
-        };
+        let Self { buckets, outputs, touched, chunk_marks } = self;
+        let mut touch = |table: usize, chunk: u32| chunk_marks.touch(table, chunk, touched);
 
         let mut top = 0usize;
         let mut num_splats = 0usize;

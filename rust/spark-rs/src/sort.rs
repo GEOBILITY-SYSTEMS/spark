@@ -70,7 +70,7 @@ const RADIX_BASE: usize = 1 << RADIX_BITS;
 const RADIX_MASK: u32 = RADIX_BASE as u32 - 1;
 /// Positive f32 bit patterns order like their values, so depths are clamped
 /// to [2^-16, 2^24] and that span of bit patterns is scaled into two 11-bit
-/// digits. Every octave keeps ~2^17 steps (1e-5 relative depth precision),
+/// digits. Every octave keeps 2^16 steps (~1.5e-5 relative depth precision),
 /// and a fixed range saves the pass that would find the frame's depth range.
 const DEPTH_MIN_BITS: u32 = 0x3780_0000;
 const DEPTH_MAX_BITS: u32 = 0x4b80_0000;

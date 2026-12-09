@@ -19,7 +19,7 @@
 
 use glam::Vec3A;
 
-use crate::lod_traverse::{bucket_index, f16_bits_to_f32, LodSplat, LodTraverseInstance, LodTraverseStats, NUM_BUCKETS};
+use crate::lod_traverse::{bucket_index, f16_bits_to_f32, ChunkMarks, LodSplat, LodTraverseInstance, LodTraverseStats, NUM_BUCKETS};
 
 const NONE: u32 = u32::MAX;
 const PAGE_SHIFT: u32 = 16;
@@ -41,6 +41,7 @@ struct View {
     lod_scale: f32,
     behind_foveate: f32,
     cone_foveate: f32,
+    cone_dot0: f32,
     cone_dot: f32,
     inv_inner_span: f32,
     inv_cone_dot: f32,
@@ -55,23 +56,28 @@ impl View {
             lod_scale: instance.lod_scale,
             behind_foveate: instance.behind_foveate,
             cone_foveate: instance.cone_foveate,
+            cone_dot0: instance.cone_dot0,
             cone_dot: instance.cone_dot,
             inv_inner_span: if span > 0.0 { 1.0 / span } else { f32::MAX },
             inv_cone_dot: if instance.cone_dot > 0.0 { 1.0 / instance.cone_dot } else { 0.0 },
         }
     }
 
-    /// `LodTraverseInstance::pixel_scale` without branches.
+    /// `LodTraverseInstance::pixel_scale` without branches. The selects
+    /// mirror the reference's thresholds so that a zero-width inner cone, a
+    /// 180 degree cone or a camera at a node's center rank nodes the same.
     #[inline(always)]
     fn pixel_scale(&self, geometry: [u16; 4]) -> f32 {
         let x = f16_bits_to_f32(geometry[0]) - self.origin.x;
         let y = f16_bits_to_f32(geometry[1]) - self.origin.y;
         let z = f16_bits_to_f32(geometry[2]) - self.origin.z;
         let inv_distance = 1.0 / (x * x + y * y + z * z).sqrt().max(1.0e-6);
-        let dot = (x * self.forward.x + y * self.forward.y + z * self.forward.z) * inv_distance;
+        let forward_dot = x * self.forward.x + y * self.forward.y + z * self.forward.z;
+        let dot = forward_dot * inv_distance;
         let inner = self.cone_foveate + (1.0 - self.cone_foveate) * ((dot - self.cone_dot) * self.inv_inner_span).clamp(0.0, 1.0);
         let outer = self.behind_foveate + (self.cone_foveate - self.behind_foveate) * (dot * self.inv_cone_dot).clamp(0.0, 1.0);
-        let foveate = if dot >= self.cone_dot { inner } else { outer };
+        let foveate = if dot >= self.cone_dot0 { 1.0 } else if dot >= self.cone_dot { inner } else { outer };
+        let foveate = if forward_dot > 0.0 { foveate } else { self.behind_foveate };
         foveate * f16_bits_to_f32(geometry[3]) * inv_distance * self.lod_scale
     }
 
@@ -156,6 +162,15 @@ struct Expansion {
     child_count: u16,
 }
 
+/// A chunk the cut uses or wants, with the table that deduplicates it.
+#[derive(Clone, Copy)]
+struct WantedChunk {
+    priority: f32,
+    lod_id: u32,
+    chunk: u32,
+    table: usize,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Root {
     Leaf(u32),
@@ -218,7 +233,9 @@ pub struct LodCut {
     skipped_splits: usize,
     skipped_merges: usize,
     page_priority: Vec<f32>,
-    wanted: Vec<(f32, u32, u32)>,
+    wanted: Vec<WantedChunk>,
+    chunk_marks: ChunkMarks,
+    table_of_instance: Vec<usize>,
     min_pixel_scale: f32,
     /// Paged splat indices selected for each instance, in instance order.
     pub outputs: Vec<Vec<u32>>,
@@ -262,6 +279,8 @@ impl LodCut {
             skipped_merges: 0,
             page_priority: Vec::new(),
             wanted: Vec::new(),
+            chunk_marks: ChunkMarks::default(),
+            table_of_instance: Vec::new(),
             min_pixel_scale: f32::INFINITY,
             outputs: Vec::new(),
             touched: Vec::new(),
@@ -270,9 +289,14 @@ impl LodCut {
     }
 
     /// Records that a page's contents are about to change. The next update
-    /// first collapses every expanded node with children in the page.
+    /// first collapses every expanded node with children in the page. Pages
+    /// the cut does not expand into need no collapse, which also keeps the
+    /// list bounded while the cut is not being updated.
     pub fn invalidate_page(&mut self, page: u32) {
-        self.invalidated_pages.push(page);
+        let referenced = self.page_refs.get(page as usize).is_some_and(|&refs| refs > 0);
+        if referenced && !self.invalidated_pages.contains(&page) {
+            self.invalidated_pages.push(page);
+        }
     }
 
     /// Turns expanded nodes with children in the given pages back into
@@ -568,7 +592,6 @@ impl LodCut {
         let keys: Vec<(u32, u32)> = instances.iter().map(|instance| (instance.lod_id, instance.root_index)).collect();
         let rebuild = keys != self.instance_keys || self.roots.len() != instances.len();
         let mut invalidated = std::mem::take(&mut self.invalidated_pages);
-        invalidated.retain(|&page| self.page_refs.get(page as usize).is_some_and(|&refs| refs > 0));
         if rebuild {
             self.instance_keys = keys;
             self.reset(instances);
@@ -580,6 +603,7 @@ impl LodCut {
         }
         invalidated.clear();
         self.invalidated_pages = invalidated;
+        self.table_of_instance = self.chunk_marks.begin(instances);
 
         let views: Vec<View> = instances.iter().map(View::new).collect();
         if !self.update(instances, &views, max_splats, pixel_scale_limit, !rebuild) {
@@ -686,7 +710,17 @@ impl LodCut {
         self.sweep(views, limit, !allow_trade);
 
         let max_steps = 4 * max_splats + 4 * self.state.len() + 1024;
+        // The top candidate's parent, taken out of the merge queue while the
+        // candidate looks for a less important node to trade: merging the
+        // parent would drop the candidate itself.
+        let mut set_aside: Option<(u32, u32)> = None;
         for _ in 0..max_steps {
+            if let Some((parent, generation)) = set_aside {
+                if self.peek_split().is_none_or(|slot| self.node[slot as usize].parent != parent) {
+                    self.merge_queue.push(bucket_index(self.pixel_scale[parent as usize]), parent, generation);
+                    set_aside = None;
+                }
+            }
             // Queued nodes past a window edge may be outranked by skipped ones.
             if self.peek_merge().is_some_and(|slot| bucket_index(self.pixel_scale[slot as usize]) >= self.merge_ceiling) && self.open_merges() {
                 continue;
@@ -720,10 +754,11 @@ impl LodCut {
                 // Stays in the cut until its children's chunks arrive.
                 self.expand_queue.buckets[self.expand_queue.top].pop();
                 let lod_id = instances[instance_index].lod_id;
+                let table = self.table_of_instance[instance_index];
                 let first_chunk = node.child_start >> PAGE_SHIFT;
                 let last_chunk = (node.child_start + node.child_count as u32 - 1) >> PAGE_SHIFT;
-                self.wanted.push((pixel_scale, lod_id, first_chunk));
-                self.wanted.push((pixel_scale, lod_id, last_chunk));
+                self.wanted.push(WantedChunk { priority: pixel_scale, lod_id, chunk: first_chunk, table });
+                self.wanted.push(WantedChunk { priority: pixel_scale, lod_id, chunk: last_chunk, table });
                 continue;
             };
             if self.num_splats - 1 + node.child_count as usize <= max_splats {
@@ -735,13 +770,16 @@ impl LodCut {
                 }
                 continue;
             }
-            // Trade a less important expanded node for this candidate, unless
-            // that node is the candidate's own parent.
+            // Trade a less important expanded node for this candidate.
             let split_bucket = bucket_index(pixel_scale);
             match merge {
-                Some(merge) if allow_trade && merge != node.parent && bucket_index(self.pixel_scale[merge as usize]) < split_bucket => {
+                Some(merge) if allow_trade && bucket_index(self.pixel_scale[merge as usize]) < split_bucket => {
                     self.merge_queue.buckets[self.merge_queue.bottom].pop();
-                    self.merge(merge, limit);
+                    if merge == node.parent {
+                        set_aside.get_or_insert((merge, self.expansion[merge as usize].generation));
+                    } else {
+                        self.merge(merge, limit);
+                    }
                 }
                 None if allow_trade && split_bucket > self.merge_ceiling && self.open_merges() => {}
                 _ => {
@@ -840,22 +878,21 @@ impl LodCut {
             }
         }
 
-        for instance in instances {
-            self.wanted.push((f32::INFINITY, instance.lod_id, 0));
+        for (instance, &table) in instances.iter().zip(self.table_of_instance.iter()) {
+            let lod_id = instance.lod_id;
+            self.wanted.push(WantedChunk { priority: f32::INFINITY, lod_id, chunk: 0, table });
             for (chunk, &page) in instance.chunk_to_page.iter().enumerate() {
                 if let Some(&priority) = self.page_priority.get(page as usize) {
                     if priority > f32::NEG_INFINITY {
-                        self.wanted.push((priority, instance.lod_id, chunk as u32));
+                        self.wanted.push(WantedChunk { priority, lod_id, chunk: chunk as u32, table });
                     }
                 }
             }
         }
-        self.wanted.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        self.wanted.sort_by(|a, b| b.priority.total_cmp(&a.priority).then(a.lod_id.cmp(&b.lod_id)).then(a.chunk.cmp(&b.chunk)));
         self.touched.clear();
-        for &(_, lod_id, chunk) in self.wanted.iter() {
-            if !self.touched.contains(&(lod_id, chunk)) {
-                self.touched.push((lod_id, chunk));
-            }
+        for wanted in self.wanted.iter() {
+            self.chunk_marks.touch(wanted.table, wanted.chunk, &mut self.touched);
         }
 
         let output_size = self.outputs.iter().map(Vec::len).sum();
@@ -919,7 +956,17 @@ mod tests {
             children[next] = (start as u32, count as u16);
             next += 1;
         }
-        let splats: Vec<LodSplat> = (0..centers.len()).map(|i| LodSplat::new(centers[i], sizes[i], children[i].0, children[i].1)).collect();
+        tree_from_splats((0..centers.len()).map(|i| LodSplat::new(centers[i], sizes[i], children[i].0, children[i].1)).collect())
+    }
+
+    /// Children must come after their parent, as in a RAD file.
+    fn tree_from_splats(splats: Vec<LodSplat>) -> Tree {
+        let mut parents = vec![u32::MAX; splats.len()];
+        for (index, splat) in splats.iter().enumerate() {
+            for child in splat.child_start..splat.child_start + splat.child_count as u32 {
+                parents[child as usize] = index as u32;
+            }
+        }
         let mut leaves_below = vec![0u32; splats.len()];
         for index in (0..splats.len()).rev() {
             if splats[index].child_count == 0 {
@@ -1151,5 +1198,233 @@ mod tests {
             }
         }
         assert_eq!(cut.rebuilds, 1);
+    }
+
+    /// The view mapping of `traverse_lod_trees`, cone angles in degrees.
+    fn instance_with_cones<'a>(tree: &'a Tree, chunk_to_page: &'a [u32], origin: Vec3A, forward: Vec3A, inner_fov: f32, outer_fov: f32) -> LodTraverseInstance<'a> {
+        let cone_dot = |fov: f32| if fov > 0.0 { (0.5 * fov.clamp(0.0, 180.0)).to_radians().cos() } else { 1.0 };
+        let cone_dot0 = cone_dot(inner_fov);
+        LodTraverseInstance { cone_dot0, cone_dot: cone_dot(outer_fov).min(cone_dot0), ..instance(tree, chunk_to_page, origin, forward) }
+    }
+
+    fn assert_within_budget(outputs: &[Vec<u32>], budget: usize) {
+        let total: usize = outputs.iter().map(Vec::len).sum();
+        assert!(total <= budget, "{total} splats over the budget of {budget}");
+    }
+
+    #[test]
+    fn trades_past_the_parent_of_the_top_candidate() {
+        let leaf = |x: f32, y: f32, z: f32, size: f32| LodSplat::new(Vec3A::new(x, y, z), size, 0, 0);
+        // The camera sits inside parent 1, whose center is behind it, so its
+        // in-view child 3 outranks it and outranks the expanded node 2.
+        let tree = tree_from_splats(vec![
+            LodSplat::new(Vec3A::new(0.0, 0.0, 5.0), 100.0, 1, 2),
+            LodSplat::new(Vec3A::new(0.0, 0.0, -2.0), 4.0, 3, 2),
+            LodSplat::new(Vec3A::new(0.0, 0.0, 5.0), 5.0, 5, 2),
+            LodSplat::new(Vec3A::new(0.0, 0.0, 1.0), 2.0, 7, 4),
+            leaf(0.0, 0.0, -3.0, 1.0),
+            leaf(0.5, 0.0, 5.0, 2.0),
+            leaf(-0.5, 0.0, 5.0, 2.0),
+            leaf(0.3, 0.3, 1.0, 0.5),
+            leaf(-0.3, 0.3, 1.0, 0.5),
+            leaf(0.3, -0.3, 1.0, 0.5),
+            leaf(-0.3, -0.3, 1.0, 0.5),
+        ]);
+        let pages = identity_pages(&tree);
+        let view = instance(&tree, &pages, Vec3A::ZERO, Vec3A::Z);
+        let pixel_scales: Vec<f32> = [1, 2, 3].iter().map(|&index| view.pixel_scale(&tree.splats[index])).collect();
+        assert!(pixel_scales[0] < pixel_scales[1] && pixel_scales[1] < pixel_scales[2], "{pixel_scales:?}");
+        let budget = 6;
+        let sorted = |output: &[u32]| {
+            let mut output = output.to_vec();
+            output.sort_unstable();
+            output
+        };
+
+        let mut cut = LodCut::new();
+        cut.traverse(std::slice::from_ref(&view), budget, 1.0e-3);
+        assert_eq!(sorted(&cut.outputs[0]), [3, 4, 5, 6], "the first update splits in pixel scale order until node 3 does not fit");
+
+        for _ in 0..2 {
+            cut.traverse(std::slice::from_ref(&view), budget, 1.0e-3);
+            assert_within_budget(&cut.outputs, budget);
+            assert_valid_cut(&tree, &pages, &cut.outputs[0]);
+            assert_eq!(sorted(&cut.outputs[0]), [2, 4, 7, 8, 9, 10], "node 2 is traded for node 3");
+        }
+        assert_eq!(cut.rebuilds, 1);
+    }
+
+    #[test]
+    fn compacts_released_slots_and_stays_valid() {
+        let tree = build_tree(400_000, 19, true);
+        let pages = identity_pages(&tree);
+        let mut cut = LodCut::new();
+        let view = instance(&tree, &pages, Vec3A::new(3.0, -2.0, 5.0), Vec3A::new(-0.4, 0.2, -0.9));
+        cut.traverse(std::slice::from_ref(&view), 400_000, 1.0e-7);
+        cut.traverse(std::slice::from_ref(&view), 2_000, 1.0e-7);
+        let slots = cut.state.len();
+        assert!(cut.released >= 1 << 16 && cut.released * 4 >= slots, "the test needs enough released slots: {} of {slots}", cut.released);
+
+        let mut origin = Vec3A::new(3.0, -2.0, 5.0);
+        for (step, budget) in [50_000, 50_000, 120_000, 5_000, 80_000].into_iter().enumerate() {
+            origin += Vec3A::new(0.6, -0.3, 0.4);
+            let view = instance(&tree, &pages, origin, Vec3A::new(-0.4, 0.2, -0.9));
+            cut.traverse(std::slice::from_ref(&view), budget, 1.0e-5);
+            if step == 0 {
+                assert!(cut.state.len() < slots / 2, "released slots were not compacted: {} of {slots}", cut.state.len());
+            }
+            assert_within_budget(&cut.outputs, budget);
+            assert_valid_cut(&tree, &pages, &cut.outputs[0]);
+            let expected = full(std::slice::from_ref(&view), budget, 1.0e-5);
+            let similarity = similarity(&cut.outputs[0], &expected[0]);
+            assert!(similarity > 0.97, "step {step}: similarity {similarity}");
+        }
+        assert_eq!(cut.rebuilds, 1);
+    }
+
+    #[test]
+    fn falls_back_to_a_rebuild_when_an_update_does_not_settle() {
+        // Splitting a single-child node keeps the splat count, so a long chain
+        // needs more steps than a budget of one allows.
+        let length = 3_000u32;
+        let tree = tree_from_splats((0..length).map(|index| LodSplat::new(Vec3A::new(0.0, 0.0, 5.0), 1.0, index + 1, (index + 1 < length) as u16)).collect());
+        let pages = identity_pages(&tree);
+        let view = instance(&tree, &pages, Vec3A::ZERO, Vec3A::Z);
+        let mut cut = LodCut::new();
+
+        cut.traverse(std::slice::from_ref(&view), 1, 1.0e-3);
+        assert_eq!(cut.rebuilds, 2, "the unsettled update falls back to a rebuild");
+        assert_within_budget(&cut.outputs, 1);
+        assert_valid_cut(&tree, &pages, &cut.outputs[0]);
+        assert!(cut.outputs[0][0] < length - 1, "the test needs the rebuild to stop early too");
+
+        cut.traverse(std::slice::from_ref(&view), 1, 1.0e-3);
+        assert_eq!(cut.rebuilds, 2, "the next update continues from the partial cut");
+        assert_valid_cut(&tree, &pages, &cut.outputs[0]);
+        assert_eq!(cut.outputs[0], full(std::slice::from_ref(&view), 1, 1.0e-3)[0]);
+    }
+
+    #[test]
+    fn follows_changes_to_the_instance_set() {
+        let first = build_tree(150_000, 21, false);
+        let second = build_tree(100_000, 23, true);
+        let single_leaf = tree_from_splats(vec![LodSplat::new(Vec3A::new(1.0, 0.0, 0.0), 2.0, 0, 0)]);
+        let (first_pages, second_pages, leaf_pages) = (identity_pages(&first), identity_pages(&second), identity_pages(&single_leaf));
+        let origin = Vec3A::new(3.0, -2.0, 5.0);
+        let forward = Vec3A::new(-0.4, 0.2, -0.9);
+        let trees = [&first, &second, &single_leaf];
+        let views = [
+            instance(&first, &first_pages, origin, forward),
+            LodTraverseInstance { lod_id: 8, ..instance(&second, &second_pages, origin, forward) },
+            LodTraverseInstance { lod_id: 9, ..instance(&single_leaf, &leaf_pages, origin, forward) },
+        ];
+        let budget = 60_000;
+        let mut cut = LodCut::new();
+        for (set, members) in [&[0usize][..], &[0, 1], &[1, 0], &[0, 2], &[2], &[1, 2, 0], &[0]].into_iter().enumerate() {
+            let instances: Vec<LodTraverseInstance> = members.iter().map(|&member| views[member].clone()).collect();
+            for _ in 0..2 {
+                cut.traverse(&instances, budget, 1.0e-5);
+                assert_eq!(cut.outputs.len(), members.len());
+                assert_within_budget(&cut.outputs, budget);
+                let expected = full(&instances, budget, 1.0e-5);
+                for (index, &member) in members.iter().enumerate() {
+                    let pages = [&first_pages, &second_pages, &leaf_pages][member];
+                    assert_valid_cut(trees[member], pages, &cut.outputs[index]);
+                    let similarity = similarity(&cut.outputs[index], &expected[index]);
+                    assert!(similarity > 0.97, "set {set} instance {member}: similarity {similarity}");
+                }
+            }
+            assert_eq!(cut.rebuilds, set as u32 + 1, "set {set}: a changed instance set rebuilds once");
+            let lod_ids: HashSet<u32> = cut.touched.iter().map(|&(lod_id, _)| lod_id).collect();
+            let expected_lod_ids: HashSet<u32> = members.iter().map(|&member| views[member].lod_id).collect();
+            assert_eq!(lod_ids, expected_lod_ids, "set {set}: chunks are requested for the current instances only");
+        }
+    }
+
+    #[test]
+    fn vectorized_pixel_scale_matches_the_reference() {
+        let tree = build_tree(20_000, 29, false);
+        let pages = identity_pages(&tree);
+        let node_center = tree.splats[123].center();
+        let mut nodes: Vec<LodSplat> = tree.splats.clone();
+        nodes.push(LodSplat::new(Vec3A::new(0.5, 0.25, -1.0), 0.0, 0, 0));
+        let cones = [(120.0, 160.0), (0.0, 0.0), (0.0, 120.0), (60.0, 180.0), (180.0, 180.0), (180.0, 0.0)];
+        let poses = [
+            (Vec3A::new(3.0, -2.0, 5.0), Vec3A::new(-0.4, 0.2, -0.9)),
+            (Vec3A::ZERO, Vec3A::Z),
+            (node_center, Vec3A::new(0.3, -1.0, 0.2)),
+        ];
+        let mut boundary_differences = 0usize;
+        for (inner_fov, outer_fov) in cones {
+            for (origin, forward) in poses {
+                let reference = instance_with_cones(&tree, &pages, origin, forward, inner_fov, outer_fov);
+                let view = View::new(&reference);
+                // On the axis and at the camera, f32 arithmetic is exact, so the
+                // reference's thresholds must hold exactly.
+                let on_axis = LodSplat::new(origin + reference.forward * 4.0, 2.0, 0, 0);
+                let at_camera = LodSplat::new(origin, 2.0, 0, 0);
+                for splat in nodes.iter().chain([&on_axis, &at_camera]) {
+                    let expected = reference.pixel_scale(splat);
+                    let actual = view.pixel_scale(geometry_of(splat));
+                    if (actual - expected).abs() <= 1.0e-5 * expected.abs() {
+                        continue;
+                    }
+                    let exact = splat.center() == origin || (splat.center() - origin).normalize() == reference.forward;
+                    let delta = splat.center() - origin;
+                    let dot = delta.dot(reference.forward) / delta.length();
+                    let near_threshold = [0.0, reference.cone_dot, reference.cone_dot0].iter().any(|threshold| (dot - threshold).abs() < 1.0e-5);
+                    assert!(near_threshold && !exact, "cones {inner_fov}/{outer_fov} origin {origin}: {actual} != {expected} at dot {dot}");
+                    boundary_differences += 1;
+                }
+            }
+        }
+        assert!(boundary_differences <= 10, "{boundary_differences} differences at cone boundaries");
+    }
+
+    #[test]
+    fn degenerate_views_give_valid_cuts() {
+        let tree = build_tree(200_000, 31, true);
+        let pages = identity_pages(&tree);
+        let root_center = tree.splats[0].center();
+        let budget = 40_000;
+        for (inner_fov, outer_fov) in [(0.0, 0.0), (180.0, 180.0), (180.0, 0.0)] {
+            for origin in [root_center, root_center + Vec3A::new(2.0, 1.0, -3.0)] {
+                let mut cut = LodCut::new();
+                for _ in 0..2 {
+                    let view = instance_with_cones(&tree, &pages, origin, Vec3A::new(-0.4, 0.2, -0.9), inner_fov, outer_fov);
+                    cut.traverse(std::slice::from_ref(&view), budget, 1.0e-5);
+                    assert_within_budget(&cut.outputs, budget);
+                    assert_valid_cut(&tree, &pages, &cut.outputs[0]);
+                    let expected = full(std::slice::from_ref(&view), budget, 1.0e-5);
+                    let similarity = similarity(&cut.outputs[0], &expected[0]);
+                    assert!(similarity > 0.97, "cones {inner_fov}/{outer_fov} origin {origin}: similarity {similarity}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_only_invalidations_of_pages_the_cut_expands_into() {
+        let tree = build_tree(300_000, 37, false);
+        let pages = identity_pages(&tree);
+        let view = instance(&tree, &pages, Vec3A::new(3.0, -2.0, 5.0), Vec3A::new(-0.4, 0.2, -0.9));
+        let mut cut = LodCut::new();
+        for page in 0..8 {
+            cut.invalidate_page(page);
+        }
+        assert!(cut.invalidated_pages.is_empty(), "nothing to collapse before the first update");
+        cut.traverse(std::slice::from_ref(&view), 100_000, 1.0e-5);
+        let used_pages = cut.page_refs.iter().filter(|&&refs| refs > 0).count();
+        assert!(used_pages > 1, "the test needs a cut that spans pages");
+        for _ in 0..1_000 {
+            for page in 0..(pages.len() as u32 + 8) {
+                cut.invalidate_page(page);
+            }
+        }
+        assert_eq!(cut.invalidated_pages.len(), used_pages);
+        cut.traverse(std::slice::from_ref(&view), 100_000, 1.0e-5);
+        assert_within_budget(&cut.outputs, 100_000);
+        assert_valid_cut(&tree, &pages, &cut.outputs[0]);
+        assert!(cut.invalidated_pages.is_empty());
     }
 }
