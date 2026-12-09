@@ -151,14 +151,19 @@ export interface SparkRendererOptions {
      */
     regenerateDuringSort?: "ahead" | "never" | "always";
     /**
-     * Maximum streamed LoD chunks paged in per frame. Chunks that arrive
-     * together are spread across frames instead of uploading in one frame.
+     * Maximum streamed LoD chunks assigned a page per frame. Chunks that arrive
+     * together are spread across frames instead of uploading in one frame. A
+     * chunk that lands in a free page uploads right away; one that replaces an
+     * evicted page uploads with the next LoD update, one page per task. Changes
+     * take effect on the next frame, and values below 1 count as 1.
      * @default 4
      */
     lodPagesPerFrame?: number;
     /**
      * Update the LoD selection incrementally from the previous one (true) or
-     * traverse every LoD tree from the root on each update (false).
+     * traverse every LoD tree from the root on each update (false). Applies to
+     * the standard traversal, not to `lodTraverseMode: "dynamic"`, and takes
+     * effect on the next LoD update.
      * @default true
      */
     lodIncremental?: boolean;
@@ -382,10 +387,12 @@ export declare class SparkRenderer extends THREE.Mesh {
     private lastUpdateTime;
     private regeneratedDuringSort;
     private lodApplying;
+    private lodApply?;
     sortWorker: SplatWorker | null;
     sortTimeoutId: ReturnType<typeof setTimeout> | undefined;
     sortedCenter: THREE.Vector3;
     sortedDir: THREE.Vector3;
+    private generatedRadial;
     readback32: Uint32Array<ArrayBuffer>;
     private readonly initWatched;
     enableLod: boolean;
@@ -407,6 +414,7 @@ export declare class SparkRenderer extends THREE.Mesh {
     lodRaycast?: number;
     lodRaycastIntervalMs: number;
     lastLodRaycastTime: number;
+    private raycastStale;
     lodWorker: SplatWorker | null;
     lodMeshes: {
         mesh: SplatMesh;
@@ -470,6 +478,7 @@ export declare class SparkRenderer extends THREE.Mesh {
     private pendingLod;
     private static liveRenderers;
     constructor(options: SparkRendererOptions);
+    private onContextRestored;
     static makeUniforms(): {
         renderSize: {
             value: THREE.Vector2;

@@ -36,6 +36,7 @@ export declare class PagedSplats implements SplatSource {
     /** Paged splat indices of the current LoD selection, for CPU-side readers. */
     indices: Uint32Array;
     private indicesTextures;
+    private updateId;
     rgbMinMaxLnScaleMinMax: dyno.DynoVec4<THREE.Vector4, "rgbMinMaxLnScaleMinMax">;
     lodOpacity: dyno.DynoBool<"lodOpacity">;
     dynoNumSh: dyno.DynoInt<"numSh">;
@@ -56,10 +57,12 @@ export declare class PagedSplats implements SplatSource {
     /**
      * Like `update`, but uploads in pieces in separate tasks. The previous
      * selection stays in use until the upload completes. Returns false, without
-     * applying the selection, if the splats were disposed or `isCurrent` turned
-     * false meanwhile.
+     * applying the selection, if the splats were disposed, another update
+     * started, or `isCurrent` turned false meanwhile.
      */
     updateChunked(numSplats: number, indices: Uint32Array, isCurrent?: () => boolean): Promise<boolean>;
+    /** Uploads the current indices again, after the WebGL context was restored. */
+    restoreIndices(): void;
     private commitIndices;
     /** The index texture not in use, with room for `usedRows` rows. */
     private backIndicesTexture;
@@ -128,6 +131,7 @@ export declare class SplatPager {
     onUpdate?: () => void;
     fetchPause: number;
     private framePages;
+    private disposed;
     splatsChunkToPage: Map<PagedSplats, ({
         page: number;
         lru: number;
@@ -214,6 +218,7 @@ export declare class SplatPager {
     private newUint32ArrayTexture;
     driveFetchers(): void;
     private allocateFreeable;
+    private backlogFull;
     /**
      * Starts a new frame's paging budget and pages in chunks that waited for it.
      */
