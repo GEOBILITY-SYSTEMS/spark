@@ -140,3 +140,107 @@ test("Chunked LoD index updates upload in pieces and apply only while current", 
   expect(paged.indices).toBe(indices);
   expect(paged.dynoIndices.value).toBe(shown);
 });
+
+test("A chunked LoD index update does not apply after dispose or a newer update", async () => {
+  const { paged } = createPagedSplats();
+  const disposed = paged.updateChunked(10, new Uint32Array(16384));
+  paged.dispose();
+  expect(await disposed).toBe(false);
+  expect(paged.numSplats).toBe(0);
+  expect(paged.indices.length).toBe(0);
+
+  const fresh = createPagedSplats().paged;
+  const rows = 200;
+  const older = fresh.updateChunked(
+    rows * 16384,
+    new Uint32Array(rows * 16384),
+  );
+  const newer = new Uint32Array(16384);
+  fresh.update(5, newer);
+  expect(await older).toBe(false);
+  expect(fresh.indices).toBe(newer);
+  expect(fresh.numSplats).toBe(5);
+});
+
+test("Short LoD index arrays are padded to whole texture rows", () => {
+  const { paged, gl } = createPagedSplats();
+  paged.update(1, new Uint32Array([30]));
+  const uploaded = gl.texSubImage2D.mock.calls[0][8] as Uint32Array;
+  expect(uploaded.length).toBe(16384);
+  expect(uploaded[0]).toBe(30);
+  expect(paged.indices).toBe(uploaded);
+});
+
+function createPagerWithFetched(pagesPerFrame: number, chunks: number) {
+  const renderer = {
+    initTexture: vi.fn(),
+  } as unknown as THREE.WebGLRenderer;
+  const onUpdate = vi.fn();
+  const pager = new SplatPager({
+    renderer,
+    maxSplats: 8 * 65536,
+    pagesPerFrame,
+    onUpdate,
+  });
+  const splats = {} as PagedSplats;
+  const fetched = (pager as unknown as { fetched: unknown[] }).fetched;
+  for (let chunk = 0; chunk < chunks; chunk++) {
+    fetched.push({
+      splats,
+      chunk,
+      data: {
+        numSplats: 65536,
+        packedArray: new Uint32Array(65536 * 4),
+        extra: {},
+      },
+    });
+  }
+  return { pager, renderer, onUpdate };
+}
+
+test("A page budget of zero still pages in one chunk per frame", () => {
+  const { pager } = createPagerWithFetched(0, 2);
+  pager.beginFrame();
+  expect(pager.lodTreeUpdates).toHaveLength(1);
+  pager.beginFrame();
+  expect(pager.lodTreeUpdates).toHaveLength(2);
+});
+
+test("A disposed pager drops queued chunks and uploads", async () => {
+  const { pager, renderer } = createPagerWithFetched(1, 3);
+  pager.beginFrame();
+  pager.consumeLodTreeUpdates();
+  pager.dispose();
+  vi.mocked(renderer.initTexture).mockClear();
+  pager.beginFrame();
+  pager.processUploads();
+  await pager.processUploadsChunked();
+  expect(pager.lodTreeUpdates).toHaveLength(0);
+  expect(pager.isPending()).toBe(false);
+  expect(renderer.initTexture).not.toHaveBeenCalled();
+});
+
+test("Fetching pauses while decoded chunks wait for frames", () => {
+  const splats = {
+    fetchDecodeChunk: vi.fn(() => new Promise(() => {})),
+  } as unknown as PagedSplats;
+
+  // Two fetchers and one page per frame allow four chunks in flight or waiting.
+  const { pager: room } = createPagerWithFetched(1, 1);
+  room.numFetchers = 2;
+  room.fetchPriority = [{ splats, chunk: 10 }];
+  room.driveFetchers();
+  expect(splats.fetchDecodeChunk).toHaveBeenCalledTimes(1);
+
+  vi.mocked(splats.fetchDecodeChunk).mockClear();
+  const { pager: full } = createPagerWithFetched(1, 4);
+  full.numFetchers = 2;
+  full.autoDrive = true;
+  full.fetchPriority = [{ splats, chunk: 10 }];
+  full.driveFetchers();
+  expect(splats.fetchDecodeChunk).not.toHaveBeenCalled();
+
+  // Paging one in makes room again.
+  full.beginFrame();
+  expect(splats.fetchDecodeChunk).toHaveBeenCalledTimes(1);
+});

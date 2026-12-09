@@ -232,7 +232,12 @@ pub struct LodCut {
     merge_ceiling: usize,
     skipped_splits: usize,
     skipped_merges: usize,
+    /// Importance of each page, in one region of `page_stride` pages per
+    /// instance: instances with separate trees number their pages separately.
     page_priority: Vec<f32>,
+    page_stride: usize,
+    /// Merges made to fit the top candidate, undone if it still does not fit.
+    trade_merges: Vec<u32>,
     wanted: Vec<WantedChunk>,
     chunk_marks: ChunkMarks,
     table_of_instance: Vec<usize>,
@@ -278,6 +283,8 @@ impl LodCut {
             skipped_splits: 0,
             skipped_merges: 0,
             page_priority: Vec::new(),
+            page_stride: 0,
+            trade_merges: Vec::new(),
             wanted: Vec::new(),
             chunk_marks: ChunkMarks::default(),
             table_of_instance: Vec::new(),
@@ -588,6 +595,48 @@ impl LodCut {
         }
     }
 
+    /// Smallest pixel scale from the root to a node, which is when a
+    /// best-first traversal reaches it. Missing chunks rank by it, so they
+    /// never outrank a page holding one of their ancestors (it ranks by that
+    /// ancestor's parent's pixel scale): the pager must not evict a page to
+    /// admit a chunk only reachable through it.
+    fn path_scale(&self, slot: u32) -> f32 {
+        let mut path_scale = self.pixel_scale[slot as usize];
+        let mut parent = self.node[slot as usize].parent;
+        while parent != NONE {
+            path_scale = path_scale.min(self.pixel_scale[parent as usize]);
+            parent = self.node[parent as usize].parent;
+        }
+        path_scale
+    }
+
+    /// Splits the nodes in `trade_merges` again, last merged first. A node
+    /// whose parent was merged after it got a new slot when the parent split
+    /// again; released slots keep their parent and index, which find it.
+    fn undo_trade_merges(&mut self, instances: &[LodTraverseInstance], views: &[View], limit: f32) {
+        while let Some(merged) = self.trade_merges.pop() {
+            let slot = self.current_slot(merged);
+            let node = self.node[slot as usize];
+            let instance = &instances[self.instance[slot as usize] as usize];
+            // Its children were expanded during this update, so they are resident.
+            if let Some(pages) = Self::child_pages(&node, instance) {
+                self.split(slot, pages, instances, views, limit);
+            }
+        }
+    }
+
+    fn current_slot(&self, slot: u32) -> u32 {
+        if self.state[slot as usize] != RELEASED {
+            return slot;
+        }
+        let Node { parent, index_in_parent, .. } = self.node[slot as usize];
+        let parent = self.current_slot(parent);
+        let Expansion { run_start, run_len, .. } = self.expansion[parent as usize];
+        (run_start..run_start + run_len as u32)
+            .find(|&child| self.node[child as usize].index_in_parent == index_in_parent)
+            .expect("a split parent has a slot for every child with children")
+    }
+
     pub fn traverse(&mut self, instances: &[LodTraverseInstance], max_splats: usize, pixel_scale_limit: f32) -> LodTraverseStats {
         let keys: Vec<(u32, u32)> = instances.iter().map(|instance| (instance.lod_id, instance.root_index)).collect();
         let rebuild = keys != self.instance_keys || self.roots.len() != instances.len();
@@ -631,6 +680,8 @@ impl LodCut {
         let (split_floor, merge_ceiling) = (self.split_floor, self.merge_ceiling);
         let count = self.state.len();
         let (states, pixel_scales) = (&self.state[..count], &self.pixel_scale[..count]);
+        let stride = self.page_stride;
+        let single = views.len() == 1;
         let mut skipped_splits = 0;
         let mut skipped_merges = 0;
         let mut min_pixel_scale = f32::INFINITY;
@@ -640,8 +691,9 @@ impl LodCut {
             if states[slot] == EXPANDED {
                 min_pixel_scale = min_pixel_scale.min(pixel_scale);
                 // Every page an expanded node's children live in stays wanted.
+                let base = if single { 0 } else { self.instance[slot] as usize * stride };
                 for page in self.expansion[slot].pages {
-                    let priority = &mut self.page_priority[page as usize];
+                    let priority = &mut self.page_priority[base + page as usize];
                     *priority = priority.max(pixel_scale);
                 }
             }
@@ -703,9 +755,11 @@ impl LodCut {
         self.expand_queue.clear();
         self.merge_queue.clear();
         self.wanted.clear();
+        self.trade_merges.clear();
         let max_page = instances.iter().flat_map(|instance| instance.chunk_to_page.iter().copied()).filter(|&page| page != NONE).max().unwrap_or(0);
+        self.page_stride = max_page as usize + 1;
         self.page_priority.clear();
-        self.page_priority.resize(max_page as usize + 1, f32::NEG_INFINITY);
+        self.page_priority.resize(instances.len() * self.page_stride, f32::NEG_INFINITY);
 
         self.sweep(views, limit, !allow_trade);
 
@@ -753,19 +807,22 @@ impl LodCut {
             let Some(pages) = Self::child_pages(&node, &instances[instance_index]) else {
                 // Stays in the cut until its children's chunks arrive.
                 self.expand_queue.buckets[self.expand_queue.top].pop();
+                let path_scale = self.path_scale(slot);
                 let lod_id = instances[instance_index].lod_id;
                 let table = self.table_of_instance[instance_index];
                 let first_chunk = node.child_start >> PAGE_SHIFT;
                 let last_chunk = (node.child_start + node.child_count as u32 - 1) >> PAGE_SHIFT;
-                self.wanted.push(WantedChunk { priority: pixel_scale, lod_id, chunk: first_chunk, table });
-                self.wanted.push(WantedChunk { priority: pixel_scale, lod_id, chunk: last_chunk, table });
+                self.wanted.push(WantedChunk { priority: path_scale, lod_id, chunk: first_chunk, table });
+                self.wanted.push(WantedChunk { priority: path_scale, lod_id, chunk: last_chunk, table });
                 continue;
             };
             if self.num_splats - 1 + node.child_count as usize <= max_splats {
                 self.expand_queue.buckets[self.expand_queue.top].pop();
                 self.split(slot, pages, instances, views, limit);
+                self.trade_merges.clear();
+                let base = instance_index * self.page_stride;
                 for page in pages {
-                    let priority = &mut self.page_priority[page as usize];
+                    let priority = &mut self.page_priority[base + page as usize];
                     *priority = priority.max(pixel_scale);
                 }
                 continue;
@@ -778,11 +835,14 @@ impl LodCut {
                     if merge == node.parent {
                         set_aside.get_or_insert((merge, self.expansion[merge as usize].generation));
                     } else {
+                        self.trade_merges.push(merge);
                         self.merge(merge, limit);
                     }
                 }
                 None if allow_trade && split_bucket > self.merge_ceiling && self.open_merges() => {}
                 _ => {
+                    // The merges made room for nothing, so they would only lose detail.
+                    self.undo_trade_merges(instances, views, limit);
                     self.last_split_bucket = split_bucket;
                     self.last_merge_bucket = merge.map_or(NUM_BUCKETS, |merge| bucket_index(self.pixel_scale[merge as usize]));
                     return true;
@@ -878,11 +938,12 @@ impl LodCut {
             }
         }
 
-        for (instance, &table) in instances.iter().zip(self.table_of_instance.iter()) {
+        for (instance_index, (instance, &table)) in instances.iter().zip(self.table_of_instance.iter()).enumerate() {
             let lod_id = instance.lod_id;
             self.wanted.push(WantedChunk { priority: f32::INFINITY, lod_id, chunk: 0, table });
+            let priorities = &self.page_priority[instance_index * self.page_stride..(instance_index + 1) * self.page_stride];
             for (chunk, &page) in instance.chunk_to_page.iter().enumerate() {
-                if let Some(&priority) = self.page_priority.get(page as usize) {
+                if let Some(&priority) = priorities.get(page as usize) {
                     if priority > f32::NEG_INFINITY {
                         self.wanted.push(WantedChunk { priority, lod_id, chunk: chunk as u32, table });
                     }
@@ -1252,6 +1313,87 @@ mod tests {
             assert_eq!(sorted(&cut.outputs[0]), [2, 4, 7, 8, 9, 10], "node 2 is traded for node 3");
         }
         assert_eq!(cut.rebuilds, 1);
+    }
+
+    fn trade_tree() -> Tree {
+        let leaf = |x: f32, y: f32, z: f32, size: f32| LodSplat::new(Vec3A::new(x, y, z), size, 0, 0);
+        tree_from_splats(vec![
+            LodSplat::new(Vec3A::new(0.0, 0.0, 5.0), 100.0, 1, 2),
+            LodSplat::new(Vec3A::new(0.0, 0.0, -2.0), 4.0, 3, 2),
+            LodSplat::new(Vec3A::new(0.0, 0.0, 5.0), 5.0, 5, 2),
+            LodSplat::new(Vec3A::new(0.0, 0.0, 1.0), 2.0, 7, 4),
+            leaf(0.0, 0.0, -3.0, 1.0),
+            leaf(0.5, 0.0, 5.0, 2.0),
+            leaf(-0.5, 0.0, 5.0, 2.0),
+            leaf(0.3, 0.3, 1.0, 0.5),
+            leaf(-0.3, 0.3, 1.0, 0.5),
+            leaf(0.3, -0.3, 1.0, 0.5),
+            leaf(-0.3, -0.3, 1.0, 0.5),
+        ])
+    }
+
+    #[test]
+    fn keeps_detail_when_a_trade_cannot_fit() {
+        // As in the trade test, but merging node 2 frees one splat where
+        // node 3 needs three, so trading would only lose detail.
+        let tree = trade_tree();
+        let pages = identity_pages(&tree);
+        let view = instance(&tree, &pages, Vec3A::ZERO, Vec3A::Z);
+        let mut cut = LodCut::new();
+        for _ in 0..3 {
+            cut.traverse(std::slice::from_ref(&view), 5, 1.0e-3);
+            assert_valid_cut(&tree, &pages, &cut.outputs[0]);
+            let mut output = cut.outputs[0].clone();
+            output.sort_unstable();
+            assert_eq!(output, [3, 4, 5, 6]);
+        }
+        assert_eq!(cut.rebuilds, 1);
+    }
+
+    /// Root in chunk 0 with two children in chunk 1; child A is in view near
+    /// the camera, so it outranks the root, and its children are in chunk 2.
+    fn chunked_tree() -> Tree {
+        let leaf = |z: f32| LodSplat::new(Vec3A::new(0.0, 0.0, z), 0.1, 0, 0);
+        let mut splats: Vec<LodSplat> = (0..3 << PAGE_SHIFT).map(|_| leaf(-100.0)).collect();
+        let chunk1 = 1 << PAGE_SHIFT;
+        let chunk2 = 2 << PAGE_SHIFT;
+        splats[0] = LodSplat::new(Vec3A::new(0.0, 0.0, 50.0), 100.0, chunk1, 2);
+        splats[chunk1 as usize] = LodSplat::new(Vec3A::new(0.0, 0.0, 1.0), 5.0, chunk2, 2);
+        splats[chunk1 as usize + 1] = LodSplat::new(Vec3A::new(0.0, 0.0, 90.0), 1.0, chunk2 + 2, 2);
+        tree_from_splats(splats)
+    }
+
+    #[test]
+    fn ranks_a_page_above_the_pages_below_it() {
+        let tree = chunked_tree();
+        let pages = [0, 1, NONE];
+        let view = instance(&tree, &pages, Vec3A::ZERO, Vec3A::Z);
+        let chunk1 = 1 << PAGE_SHIFT;
+        assert!(view.pixel_scale(&tree.splats[chunk1 as usize]) > view.pixel_scale(&tree.splats[0]));
+        let mut cut = LodCut::new();
+        cut.traverse(std::slice::from_ref(&view), 100, 1.0e-3);
+        let position = |chunk: u32| cut.touched.iter().position(|&entry| entry == (7, chunk)).unwrap();
+        assert!(position(1) < position(2), "chunk 1 leads to chunk 2: {:?}", cut.touched);
+    }
+
+    #[test]
+    fn ranks_pages_of_each_instance_separately() {
+        // The packed tree expands into its own page 1. The paged tree has an
+        // unused chunk in pager page 1, which must not inherit that rank.
+        let packed_tree = chunked_tree();
+        let packed_pages = [0, 1, 2];
+        let paged_tree = trade_tree();
+        let mut paged_splats = paged_tree.splats.clone();
+        paged_splats.resize(2 << PAGE_SHIFT, LodSplat::new(Vec3A::ZERO, 0.1, 0, 0));
+        let paged_pages = [0, NONE, NONE, NONE, NONE, 1];
+        let mut paged = instance(&paged_tree, &paged_pages, Vec3A::ZERO, Vec3A::Z);
+        paged.splats = &paged_splats;
+        let mut packed = instance(&packed_tree, &packed_pages, Vec3A::ZERO, Vec3A::Z);
+        packed.lod_id = 8;
+        let mut cut = LodCut::new();
+        cut.traverse(&[paged, packed], 100, 1.0e-3);
+        assert!(cut.touched.contains(&(8, 1)));
+        assert!(!cut.touched.contains(&(7, 5)), "{:?}", cut.touched);
     }
 
     #[test]

@@ -70,11 +70,16 @@ pub struct LodTraverseInstance<'a> {
 /// WebAssembly has no f16 instructions and `half` falls back to a branchy
 /// software conversion. For finite values, shifting the exponent and mantissa
 /// into place and rescaling by 2^112 rebiases the exponent and normalizes
-/// subnormals exactly, without branches.
+/// subnormals exactly. Infinity and NaN, which the encoder produces for sizes
+/// above the f16 range, get the f32 maximum exponent through a select, so
+/// the conversion stays branch-free.
 #[inline(always)]
 pub fn f16_bits_to_f32(bits: u16) -> f32 {
     let bits = bits as u32;
-    f32::from_bits(((bits & 0x8000) << 16) | ((bits & 0x7fff) << 13)) * f32::from_bits(0x7780_0000)
+    let shifted = ((bits & 0x8000) << 16) | ((bits & 0x7fff) << 13);
+    let finite = f32::from_bits(shifted) * f32::from_bits(0x7780_0000);
+    let special = f32::from_bits(shifted | 0x7f80_0000);
+    if bits & 0x7c00 == 0x7c00 { special } else { finite }
 }
 
 impl LodTraverseInstance<'_> {
@@ -502,13 +507,27 @@ mod tests {
     }
 
     #[test]
-    fn converts_every_finite_f16_exactly() {
+    fn converts_every_f16_exactly() {
         for bits in 0..=u16::MAX {
             let value = f16::from_bits(bits);
-            if value.is_finite() {
-                assert_eq!(f16_bits_to_f32(bits).to_bits(), value.to_f32().to_bits(), "bits {bits:#06x}");
+            let converted = f16_bits_to_f32(bits);
+            if value.is_nan() {
+                assert!(converted.is_nan(), "bits {bits:#06x}");
+            } else {
+                assert_eq!(converted.to_bits(), value.to_f32().to_bits(), "bits {bits:#06x}");
             }
         }
+    }
+
+    #[test]
+    fn refines_a_node_whose_size_overflowed_to_infinity() {
+        // The encoder rounds sizes above the f16 range to infinity; such a
+        // node must rank above every finite one instead of as 65,536.
+        let mut buffer = [0u32; 4];
+        crate::splat_encode::encode_lod_tree(&mut buffer, &[0.0, 0.0, 1.0e4], 1.0, &[4.0e4; 3], 0, 0);
+        let size = f16::from_bits((buffer[1] >> 16) as u16);
+        assert!(size.is_infinite());
+        assert!(f16_bits_to_f32(size.to_bits()).is_infinite());
     }
 
     #[test]

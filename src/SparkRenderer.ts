@@ -174,14 +174,19 @@ export interface SparkRendererOptions {
    */
   regenerateDuringSort?: "ahead" | "never" | "always";
   /**
-   * Maximum streamed LoD chunks paged in per frame. Chunks that arrive
-   * together are spread across frames instead of uploading in one frame.
+   * Maximum streamed LoD chunks assigned a page per frame. Chunks that arrive
+   * together are spread across frames instead of uploading in one frame. A
+   * chunk that lands in a free page uploads right away; one that replaces an
+   * evicted page uploads with the next LoD update, one page per task. Changes
+   * take effect on the next frame, and values below 1 count as 1.
    * @default 4
    */
   lodPagesPerFrame?: number;
   /**
    * Update the LoD selection incrementally from the previous one (true) or
-   * traverse every LoD tree from the root on each update (false).
+   * traverse every LoD tree from the root on each update (false). Applies to
+   * the standard traversal, not to `lodTraverseMode: "dynamic"`, and takes
+   * effect on the next LoD update.
    * @default true
    */
   lodIncremental?: boolean;
@@ -424,10 +429,13 @@ export class SparkRenderer extends THREE.Mesh {
   // While a LoD result's pages and indices upload in pieces, generating would
   // read pages refilled for the new selection through the old indices.
   private lodApplying = false;
+  private lodApply?: Promise<void>;
   sortWorker: SplatWorker | null = null;
   sortTimeoutId: ReturnType<typeof setTimeout> | undefined = undefined;
   sortedCenter = new THREE.Vector3().setScalar(Number.NEGATIVE_INFINITY);
   sortedDir = new THREE.Vector3().setScalar(0);
+  // Sort mode of the latest generation, which a mode change invalidates.
+  private generatedRadial = true;
   readback32 = new Uint32Array(0);
 
   // Meshes still loading; a render is requested when they finish.
@@ -453,6 +461,9 @@ export class SparkRenderer extends THREE.Mesh {
   lodRaycast?: number;
   lodRaycastIntervalMs: number;
   lastLodRaycastTime = 0;
+  // Pages changed since the last raycast traversal, so the cached raycast
+  // indices may point into pages that now hold other chunks.
+  private raycastStale = false;
 
   lodWorker: SplatWorker | null = null;
   lodMeshes: { mesh: SplatMesh; version: number }[] = [];
@@ -676,8 +687,24 @@ export class SparkRenderer extends THREE.Mesh {
         );
       }
     }
+    this.renderer.domElement?.addEventListener(
+      "webglcontextrestored",
+      this.onContextRestored,
+    );
     SparkRenderer.liveRenderers.add(this);
   }
+
+  // Three.js recreates textures from their CPU data, but the paged indices
+  // and the ordering upload without one, and accumulators lose their
+  // contents. Three.js' own handler runs first, as it was added first.
+  private onContextRestored = () => {
+    if (this.closing) return;
+    for (const { mesh } of this.lodMeshes) {
+      mesh.paged?.restoreIndices();
+    }
+    this.sortedCenter.setScalar(Number.NEGATIVE_INFINITY);
+    this.setDirty();
+  };
 
   static makeUniforms() {
     const uniforms = {
@@ -759,6 +786,10 @@ export class SparkRenderer extends THREE.Mesh {
   shutdown(): Promise<void> {
     if (this.shutdownPromise) return this.shutdownPromise;
     this.closing = true;
+    this.renderer.domElement?.removeEventListener(
+      "webglcontextrestored",
+      this.onContextRestored,
+    );
     this.autoUpdate = false;
     this.sortDirty = false;
     this.onDirty = undefined;
@@ -1113,6 +1144,12 @@ export class SparkRenderer extends THREE.Mesh {
     autoUpdate: boolean;
   }) {
     if (this.closing) return;
+    if (!autoUpdate && this.lodApplying) {
+      // An explicit update must generate the requested view, so it waits for
+      // the LoD selection being uploaded instead of skipping generation.
+      await this.lodApply?.catch(() => {});
+      if (this.closing) return;
+    }
     const renderer = this.renderer;
     if (this.ownsTimer) {
       this.timer.update();
@@ -1126,16 +1163,21 @@ export class SparkRenderer extends THREE.Mesh {
       );
     }
     this.lastUpdateTime = updateTime;
-    this.pager?.beginFrame();
+    if (this.pager) {
+      this.pager.pagesPerFrame = this.lodPagesPerFrame;
+      this.pager.beginFrame();
+    }
 
     const center = camera.getWorldPosition(new THREE.Vector3());
     const dir = camera.getWorldDirection(new THREE.Vector3());
 
     // Radial sort keys are distances from the camera, so turning in place
     // leaves the order valid.
+    const sortRadial = this.sortRadial ?? true;
     const viewChanged =
+      sortRadial !== this.generatedRadial ||
       center.distanceTo(this.sortedCenter) > 0.001 ||
-      (!this.sortRadial && dir.dot(this.sortedDir) < 0.999);
+      (!sortRadial && dir.dot(this.sortedDir) < 0.999);
 
     const next = this.accumulators.pop();
     if (!next) {
@@ -1155,7 +1197,7 @@ export class SparkRenderer extends THREE.Mesh {
         renderer,
         timer: this.timer,
         camera,
-        sortRadial: this.sortRadial ?? true,
+        sortRadial,
         renderSize: this.renderSize,
         previous: this.current,
         generators,
@@ -1221,6 +1263,7 @@ export class SparkRenderer extends THREE.Mesh {
       this.accumulators.push(next);
     } else {
       generate();
+      this.generatedRadial = sortRadial;
 
       if (this.flushAfterGenerate) {
         const gl = renderer.getContext() as WebGL2RenderingContext;
@@ -1313,17 +1356,26 @@ export class SparkRenderer extends THREE.Mesh {
     this.sortedCenter.copy(current.viewOrigin);
     this.sortedDir.copy(current.viewDirection);
 
-    const { numSplats, maxSplats } = current;
-    const rows = Math.max(1, Math.ceil(maxSplats / 16384));
-    const orderingMaxSplats = rows * 16384;
-    this.maxSplats = Math.max(this.maxSplats, orderingMaxSplats);
+    const { numSplats } = current;
+    // Size the sort buffers from the generated splats, not the accumulator's
+    // capacity, which reserves the whole LoD budget while streaming. Growing
+    // with headroom keeps a streaming selection from reallocating every sort.
+    if (numSplats > this.maxSplats || this.maxSplats === 0) {
+      const capacity = Math.min(
+        Math.ceil(numSplats * 1.25),
+        Math.max(numSplats, current.maxSplats),
+      );
+      // At least one row, which the ordering upload always sends.
+      this.maxSplats = Math.max(1, Math.ceil(capacity / 16384)) * 16384;
+    }
+    const rows = this.maxSplats / 16384;
 
     const reusable = this.orderingArrays.pop();
     const ordering =
       reusable && reusable.length >= this.maxSplats
         ? reusable
         : new Uint32Array(this.maxSplats);
-    const readback = Readback.ensureBuffer(maxSplats, this.readback32);
+    const readback = Readback.ensureBuffer(this.maxSplats, this.readback32);
     this.readback32 = readback;
 
     await this.readbackDepth({
@@ -1466,6 +1518,13 @@ export class SparkRenderer extends THREE.Mesh {
     }
     if (this.lodQuatOverride) {
       viewQuat.copy(this.lodQuatOverride).normalize();
+    }
+
+    if (
+      this.raycastStale &&
+      performance.now() - this.lastLodRaycastTime >= this.lodRaycastIntervalMs
+    ) {
+      this.lodDirty = true;
     }
 
     if (this.lastLod) {
@@ -1809,9 +1868,22 @@ export class SparkRenderer extends THREE.Mesh {
       performance.now() - this.lastLodRaycastTime >= this.lodRaycastIntervalMs;
     if (raycast) {
       this.lastLodRaycastTime = performance.now();
+      this.raycastStale = false;
     }
     const lodTreeUpdates = this.lodUpdates;
     this.lodUpdates = [];
+    if (this.lodRaycast && !raycast && lodTreeUpdates.length > 0) {
+      // Refresh the raycast indices once the interval allows, even if the
+      // LoD has settled by then.
+      if (!this.raycastStale) {
+        const wait =
+          this.lastLodRaycastTime +
+          this.lodRaycastIntervalMs -
+          performance.now();
+        setTimeout(() => this.setDirty(), Math.max(0, wait));
+      }
+      this.raycastStale = true;
+    }
 
     const traverseStart = performance.now();
     const result = await worker.call("traverseLodTrees", {
@@ -1830,13 +1902,16 @@ export class SparkRenderer extends THREE.Mesh {
     this.lastPixelLimit = pixelLimit;
 
     this.lodApplying = true;
-    try {
-      await this.pager?.processUploadsChunked();
-      await this.updateLodIndices(uuidToMesh, keyIndices);
-    } finally {
-      this.lodApplying = false;
-      this.setDirty();
-    }
+    this.lodApply = (async () => {
+      try {
+        await this.pager?.processUploadsChunked();
+        await this.updateLodIndices(uuidToMesh, keyIndices);
+      } finally {
+        this.lodApplying = false;
+        this.setDirty();
+      }
+    })();
+    await this.lodApply;
     if (this.closing) return;
     for (const [uuid, countIndices] of Object.entries(raycastIndices ?? {})) {
       const mesh = uuidToMesh.get(uuid) as SplatMesh;
