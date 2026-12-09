@@ -142,6 +142,26 @@ export interface SparkRendererOptions {
      * @default 0
      */
     minSortIntervalMs?: number;
+    /**
+     * When the view changes while a sort runs, regenerate splats for sorting:
+     * "ahead" once, timed to finish just before the running sort completes so
+     * the next sort starts right away; "never" only after the sort completes;
+     * "always" on every frame.
+     * @default "ahead"
+     */
+    regenerateDuringSort?: "ahead" | "never" | "always";
+    /**
+     * Maximum streamed LoD chunks paged in per frame. Chunks that arrive
+     * together are spread across frames instead of uploading in one frame.
+     * @default 4
+     */
+    lodPagesPerFrame?: number;
+    /**
+     * Update the LoD selection incrementally from the previous one (true) or
+     * traverse every LoD tree from the root on each update (false).
+     * @default true
+     */
+    lodIncremental?: boolean;
     enableLod?: boolean;
     /**
      * Whether to drive LOD updates (compute lodInstances, update pager, etc.).
@@ -334,6 +354,9 @@ export declare class SparkRenderer extends THREE.Mesh {
     focalAdjustment: number;
     sortRadial: boolean;
     minSortIntervalMs: number;
+    regenerateDuringSort: "ahead" | "never" | "always";
+    lodPagesPerFrame: number;
+    lodIncremental: boolean;
     readonly timer: THREE.Timer;
     private readonly ownsTimer;
     lastFrame: number;
@@ -354,6 +377,11 @@ export declare class SparkRenderer extends THREE.Mesh {
     sorting: boolean;
     sortDirty: boolean;
     lastSortTime: number;
+    private sortDurationMs;
+    private frameIntervalMs;
+    private lastUpdateTime;
+    private regeneratedDuringSort;
+    private lodApplying;
     sortWorker: SplatWorker | null;
     sortTimeoutId: ReturnType<typeof setTimeout> | undefined;
     sortedCenter: THREE.Vector3;
@@ -556,6 +584,7 @@ export declare class SparkRenderer extends THREE.Mesh {
         camera: THREE.Camera;
     }): Promise<void>;
     private updateInternal;
+    private regenerateForNextSort;
     private driveSort;
     private sortInternal;
     private ensureLodWorker;

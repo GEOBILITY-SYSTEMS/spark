@@ -53,6 +53,16 @@ export declare class PagedSplats implements SplatSource {
     /** Draw nothing until the next update(), keeping the indices texture allocated. */
     clear(): void;
     update(numSplats: number, indices: Uint32Array): void;
+    /**
+     * Like `update`, but uploads in pieces in separate tasks. The previous
+     * selection stays in use until the upload completes. Returns false, without
+     * applying the selection, if the splats were disposed or `isCurrent` turned
+     * false meanwhile.
+     */
+    updateChunked(numSplats: number, indices: Uint32Array, isCurrent?: () => boolean): Promise<boolean>;
+    private commitIndices;
+    /** The index texture not in use, with room for `usedRows` rows. */
+    private backIndicesTexture;
     prepareFetchSplat(): void;
     getNumSplats(): number;
     hasRgbDir(): boolean;
@@ -94,6 +104,11 @@ export interface SplatPagerOptions {
      */
     numFetchers?: number;
     /**
+     * Maximum fetched chunks paged in between two `beginFrame` calls.
+     * @default Infinity
+     */
+    pagesPerFrame?: number;
+    /**
      * Called after each chunk fetch attempt settles (success or failure);
      * a render is needed to page in the chunk or retry.
      */
@@ -109,8 +124,10 @@ export declare class SplatPager {
     curSh: number;
     autoDrive: boolean;
     numFetchers: number;
+    pagesPerFrame: number;
     onUpdate?: () => void;
     fetchPause: number;
+    private framePages;
     splatsChunkToPage: Map<PagedSplats, ({
         page: number;
         lru: number;
@@ -197,8 +214,15 @@ export declare class SplatPager {
     private newUint32ArrayTexture;
     driveFetchers(): void;
     private allocateFreeable;
+    /**
+     * Starts a new frame's paging budget and pages in chunks that waited for it.
+     */
+    beginFrame(): void;
     private processFetched;
+    private flushUploads;
     processUploads(): void;
+    /** Like `processUploads`, but one page per task. */
+    processUploadsChunked(): Promise<void>;
     /** True while chunk requests are in flight. */
     isFetching(): boolean;
     /**

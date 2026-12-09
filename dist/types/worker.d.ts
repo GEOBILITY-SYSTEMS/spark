@@ -151,7 +151,7 @@ type InstanceIndices = Record<string, {
  * a small budget for raycasting, all in one round trip: the main thread may be
  * busy for tens of milliseconds before it handles each reply.
  */
-declare function traverseLodTrees({ maxSplats, pixelScaleLimit, lastPixelLimit, instances, traverseMode, lodTreeUpdates, raycastSplats, }: {
+declare function traverseLodTrees({ maxSplats, pixelScaleLimit, lastPixelLimit, instances, traverseMode, lodTreeUpdates, raycastSplats, incremental, }: {
     maxSplats: number;
     pixelScaleLimit: number;
     lastPixelLimit?: number;
@@ -169,6 +169,7 @@ declare function traverseLodTrees({ maxSplats, pixelScaleLimit, lastPixelLimit, 
     traverseMode: "dynamic" | "standard";
     lodTreeUpdates?: LodTreeRange[];
     raycastSplats?: number;
+    incremental?: boolean;
 }): {
     keyIndices: InstanceIndices;
     chunks: [number, number][];
