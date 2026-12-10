@@ -1751,6 +1751,7 @@ export function yieldTask() {
 /**
  * Uploads rows of a RGBA32UI texture in pieces of TRANSFER_CHUNK_BYTES,
  * yielding between them. Returns false if `isValid` turned false meanwhile.
+ * Starts over if the WebGL context was restored meanwhile.
  */
 export async function uploadU32DataTextureRowsChunked(
   renderer: THREE.WebGLRenderer,
@@ -1764,11 +1765,21 @@ export async function uploadU32DataTextureRowsChunked(
     1,
     Math.floor(TRANSFER_CHUNK_BYTES / (width * 16)),
   );
+  const glTexture = () =>
+    (renderer.properties.get(texture) as { __webglTexture?: WebGLTexture })
+      .__webglTexture;
+  let target = glTexture();
   for (let row = 0; row < rows; row += rowsPerChunk) {
     if (row > 0) {
       await yieldTask();
       if (!isValid()) {
         return false;
+      }
+      if (glTexture() !== target) {
+        // A restored context lost the texture and the rows uploaded so far.
+        renderer.initTexture(texture);
+        target = glTexture();
+        row = 0;
       }
     }
     uploadU32DataTextureRows(

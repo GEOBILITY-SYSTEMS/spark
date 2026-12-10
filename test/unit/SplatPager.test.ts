@@ -10,6 +10,11 @@ function createPagedSplats() {
     bindBuffer: vi.fn(),
     texSubImage2D: vi.fn(),
   };
+  // Like Three.js, a restored context starts with new texture objects.
+  let glTextures = new WeakMap<object, { __webglTexture: object }>();
+  const restoreContext = () => {
+    glTextures = new WeakMap();
+  };
   const renderer = {
     getContext: () => gl,
     initTexture: vi.fn(),
@@ -18,14 +23,23 @@ function createPagedSplats() {
       bindTexture: vi.fn(),
       unbindTexture: vi.fn(),
     },
-    properties: { get: () => ({ __webglTexture: {} }) },
+    properties: {
+      get: (texture: object) => {
+        let props = glTextures.get(texture);
+        if (!props) {
+          props = { __webglTexture: {} };
+          glTextures.set(texture, props);
+        }
+        return props;
+      },
+    },
   } as unknown as THREE.WebGLRenderer;
   const paged = new PagedSplats({
     pager: { renderer } as unknown as SplatPager,
     rootUrl: "splats.spz",
     fileType: SplatFileType.SPZ,
   });
-  return { paged, gl };
+  return { paged, gl, restoreContext };
 }
 
 const rowsOf = (texture: THREE.DataTexture) => texture.image.height;
@@ -305,4 +319,26 @@ test("Fractional page budgets round down and invalid ones mean no limit", () => 
   const { pager: unlimited } = createPagerWithFetched(Number.NaN, 3);
   unlimited.beginFrame();
   expect(unlimited.lodTreeUpdates).toHaveLength(3);
+});
+
+test("A chunked index upload starts over when the context is restored meanwhile", async () => {
+  const { paged, gl, restoreContext } = createPagedSplats();
+  const initTexture = paged.pager?.renderer.initTexture as ReturnType<
+    typeof vi.fn
+  >;
+  const rows = 200;
+  const indices = new Uint32Array(rows * 16384);
+  const update = paged.updateChunked(rows * 16384, indices);
+  expect(gl.texSubImage2D).toHaveBeenCalledTimes(1);
+  restoreContext();
+  initTexture.mockClear();
+
+  expect(await update).toBe(true);
+  const startRows = gl.texSubImage2D.mock.calls.map((call) => call[3]);
+  expect(startRows[0]).toBe(0);
+  expect(startRows[1]).toBe(0);
+  const restarted = gl.texSubImage2D.mock.calls.slice(1);
+  expect(restarted.reduce((sum, call) => sum + call[5], 0)).toBe(rows);
+  expect(initTexture).toHaveBeenCalledWith(paged.dynoIndices.value);
+  expect(paged.indices).toBe(indices);
 });
