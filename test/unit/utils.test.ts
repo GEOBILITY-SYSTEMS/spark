@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import {
   floatToUint8,
+  getTransferable,
   setPackedSplatOpacity,
   unpackSplat,
 } from "../../src/utils.js";
@@ -29,5 +30,18 @@ describe("setPackedSplatOpacity", () => {
       setPackedSplatOpacity(packed, 0, opacity);
       expect(unpackSplat(packed, 0).opacity).toBeCloseTo(opacity, 2);
     }
+  });
+});
+
+describe("getTransferable", () => {
+  test("lists a buffer shared by several views once", () => {
+    const buffer = new ArrayBuffer(64);
+    const transferable = getTransferable({
+      head: new Uint32Array(buffer, 0, 4),
+      tail: [new Uint8Array(buffer, 16)],
+      other: new Float32Array(2),
+    });
+    expect(transferable).toHaveLength(2);
+    expect(transferable).toContain(buffer);
   });
 });

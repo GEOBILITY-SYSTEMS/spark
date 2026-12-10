@@ -48,8 +48,9 @@ export declare class SplatAccumulator {
             count: number;
         }[];
     };
-    ensureGenerate({ maxSplats }: {
+    ensureGenerate({ maxSplats, capacityHint, }: {
         maxSplats: number;
+        capacityHint?: number;
     }): boolean;
     private saveRenderState;
     private resetRenderState;
@@ -70,7 +71,7 @@ export declare class SplatAccumulator {
     }): {
         nextBase: number;
     };
-    prepareGenerate({ renderer, timer, camera, sortRadial, renderSize, previous, generators, globalEdits, lodInstances, }: {
+    prepareGenerate({ renderer, timer, camera, sortRadial, renderSize, previous, generators, globalEdits, lodInstances, capacityHint, }: {
         renderer: THREE.WebGLRenderer;
         timer: THREE.Timer;
         camera: THREE.Camera;
@@ -83,6 +84,7 @@ export declare class SplatAccumulator {
             numSplats: number;
             texture: THREE.DataTexture;
         }>;
+        capacityHint?: number;
     }): {
         sameMapping: boolean;
         version: number;

@@ -142,6 +142,33 @@ export interface SparkRendererOptions {
      * @default 0
      */
     minSortIntervalMs?: number;
+    /**
+     * When the view changes while a sort runs, regenerate splats for sorting:
+     * "ahead" once, timed to finish just before the running sort completes so
+     * the next sort starts right away; "never" only after the sort completes;
+     * "always" on every frame. This only paces regeneration for a moving
+     * camera; a change of a generator's version still regenerates every frame.
+     * @default "ahead"
+     */
+    regenerateDuringSort?: "ahead" | "never" | "always";
+    /**
+     * Maximum streamed LoD chunks assigned a page per frame. Chunks that arrive
+     * together are spread across frames instead of uploading in one frame. A
+     * chunk that lands in a free page uploads right away; one that replaces an
+     * evicted page uploads with the next LoD update, one page per task. Changes
+     * take effect on the next frame. Fractions round down and values below 1
+     * count as 1.
+     * @default 4
+     */
+    lodPagesPerFrame?: number;
+    /**
+     * Update the LoD selection incrementally from the previous one (true) or
+     * traverse every LoD tree from the root on each update (false). Applies to
+     * the standard traversal, not to `lodTraverseMode: "dynamic"`, and takes
+     * effect on the next LoD update.
+     * @default true
+     */
+    lodIncremental?: boolean;
     enableLod?: boolean;
     /**
      * Whether to drive LOD updates (compute lodInstances, update pager, etc.).
@@ -196,10 +223,12 @@ export interface SparkRendererOptions {
      */
     maxPagedSplats?: number;
     /**
-     * Number of parallel chunk fetchers for LoD. These are run within a shared pool
-     * of 4 background WebWorker threads, so setting it above 4 will not have any
-     * effect. Setting it 3 leaves one spare worker for other loading/decoding tasks.
-     * @default 3
+     * Number of parallel chunk fetchers for LoD. Decoding runs within a shared pool
+     * of 4 to 8 background WebWorker threads (sized from hardwareConcurrency), so
+     * setting it above the pool size doesn't speed up decoding, though downloads
+     * start before a worker is free and still run concurrently. The default
+     * leaves one spare worker for other loading/decoding tasks.
+     * @default pool size - 1
      */
     numLodFetchers?: number;
     /**
@@ -333,6 +362,9 @@ export declare class SparkRenderer extends THREE.Mesh {
     focalAdjustment: number;
     sortRadial: boolean;
     minSortIntervalMs: number;
+    regenerateDuringSort: "ahead" | "never" | "always";
+    lodPagesPerFrame: number;
+    lodIncremental: boolean;
     readonly timer: THREE.Timer;
     private readonly ownsTimer;
     lastFrame: number;
@@ -340,8 +372,11 @@ export declare class SparkRenderer extends THREE.Mesh {
     onDirty?: () => void;
     dirty: boolean;
     orderingTexture: THREE.DataTexture | null;
+    private orderingTextures;
+    private orderingArrays;
     maxSplats: number;
     activeSplats: number;
+    private accumulatorCapacityHint;
     display: SplatAccumulator;
     current: SplatAccumulator;
     accumulators: SplatAccumulator[];
@@ -350,10 +385,17 @@ export declare class SparkRenderer extends THREE.Mesh {
     sorting: boolean;
     sortDirty: boolean;
     lastSortTime: number;
+    private sortDurationMs;
+    private frameIntervalMs;
+    private lastUpdateTime;
+    private regeneratedDuringSort;
+    private lodApplying;
+    private lodApply?;
     sortWorker: SplatWorker | null;
     sortTimeoutId: ReturnType<typeof setTimeout> | undefined;
     sortedCenter: THREE.Vector3;
     sortedDir: THREE.Vector3;
+    private generatedRadial;
     readback32: Uint32Array<ArrayBuffer>;
     private readonly initWatched;
     enableLod: boolean;
@@ -375,6 +417,7 @@ export declare class SparkRenderer extends THREE.Mesh {
     lodRaycast?: number;
     lodRaycastIntervalMs: number;
     lastLodRaycastTime: number;
+    private raycastStale;
     lodWorker: SplatWorker | null;
     lodMeshes: {
         mesh: SplatMesh;
@@ -438,6 +481,7 @@ export declare class SparkRenderer extends THREE.Mesh {
     private pendingLod;
     private static liveRenderers;
     constructor(options: SparkRendererOptions);
+    private onContextRestored;
     static makeUniforms(): {
         renderSize: {
             value: THREE.Vector2;
@@ -552,6 +596,7 @@ export declare class SparkRenderer extends THREE.Mesh {
         camera: THREE.Camera;
     }): Promise<void>;
     private updateInternal;
+    private regenerateForNextSort;
     private driveSort;
     private sortInternal;
     private ensureLodWorker;

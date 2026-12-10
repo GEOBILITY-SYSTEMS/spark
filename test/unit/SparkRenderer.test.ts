@@ -181,3 +181,35 @@ test("shutdown cancels an in-flight LoD traversal without waiting for the worker
   expect(dispose).toHaveBeenCalledTimes(1);
   expect(worker.queue).toBeNull();
 });
+
+test("sort buffers follow the generated splats, not the accumulator's reserve", async () => {
+  const renderer = createRenderer();
+  renderer.readPause = 0;
+  renderer.sortDirty = true;
+  const current = renderer.current as unknown as {
+    numSplats: number;
+    maxSplats: number;
+  };
+  current.numSplats = 1_400_000;
+  current.maxSplats = 8_388_608;
+  const internal = renderer as unknown as {
+    driveSort(): Promise<void>;
+    readbackDepth(): Promise<void>;
+  };
+  vi.spyOn(internal, "readbackDepth").mockResolvedValue();
+  const worker = createWorker();
+  let sizes: { readback: number; ordering: number } | undefined;
+  vi.spyOn(worker, "call").mockImplementation((_name, args) => {
+    const { readback, ordering } = args as {
+      readback: Uint32Array;
+      ordering: Uint32Array;
+    };
+    sizes = { readback: readback.length, ordering: ordering.length };
+    return Promise.reject(new Error("stop after sizing"));
+  });
+  renderer.sortWorker = worker;
+  await expect(internal.driveSort()).rejects.toThrow("stop after sizing");
+  expect(sizes?.ordering).toBeGreaterThanOrEqual(1_400_000);
+  expect(sizes?.ordering).toBeLessThanOrEqual(1_400_000 * 1.25 + 16384);
+  expect(sizes?.readback).toBe(sizes?.ordering);
+});

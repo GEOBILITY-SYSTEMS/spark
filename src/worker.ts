@@ -681,31 +681,36 @@ function disposeLodTree({ lodId }: { lodId: number }) {
   dispose_lod_tree(lodId);
 }
 
-function updateLodTrees({
-  ranges,
-}: {
-  ranges: {
-    lodId: number;
-    pageBase: number;
-    chunkBase: number;
-    count: number;
-    lodTreeData?: Uint32Array;
-  }[];
-}) {
+type LodTreeRange = {
+  lodId: number;
+  pageBase: number;
+  chunkBase: number;
+  count: number;
+  lodTreeData?: Uint32Array;
+};
+
+function updateLodTrees({ ranges }: { ranges: LodTreeRange[] }) {
   const lodIds = new Uint32Array(ranges.map(({ lodId }) => lodId));
   const pageBases = new Uint32Array(ranges.map(({ pageBase }) => pageBase));
   const chunkBases = new Uint32Array(ranges.map(({ chunkBase }) => chunkBase));
   const counts = new Uint32Array(ranges.map(({ count }) => count));
   const lodTreeData = ranges.map(({ lodTreeData }) => lodTreeData);
 
-  const result = update_lod_trees(
-    lodIds,
-    pageBases,
-    chunkBases,
-    counts,
-    lodTreeData,
-  );
+  update_lod_trees(lodIds, pageBases, chunkBases, counts, lodTreeData);
 }
+
+type InstanceIndices = Record<
+  string,
+  { lodId: number; numSplats: number; indices: Uint32Array }
+>;
+
+/**
+ * Applies pending tree updates, traverses, and optionally traverses again with
+ * a small budget for raycasting, all in one round trip: the main thread may be
+ * busy for tens of milliseconds before it handles each reply.
+ */
+// Size of the last rendered cut, which sizes a raycast-only refresh.
+let lastRenderedSplats = 0;
 
 function traverseLodTrees({
   maxSplats,
@@ -713,6 +718,10 @@ function traverseLodTrees({
   lastPixelLimit,
   instances,
   traverseMode,
+  lodTreeUpdates,
+  raycastSplats,
+  raycastOnly = false,
+  incremental = true,
 }: {
   maxSplats: number;
   pixelScaleLimit: number;
@@ -732,7 +741,16 @@ function traverseLodTrees({
     }
   >;
   traverseMode: "dynamic" | "standard";
+  lodTreeUpdates?: LodTreeRange[];
+  raycastSplats?: number;
+  /** Refresh only the raycast cut, leaving the rendered one as it is. */
+  raycastOnly?: boolean;
+  incremental?: boolean;
 }) {
+  if (lodTreeUpdates && lodTreeUpdates.length > 0) {
+    updateLodTrees({ ranges: lodTreeUpdates });
+  }
+
   const keyInstances = Object.entries(instances);
   const lodIds = new Uint32Array(
     keyInstances.map(([_key, instance]) => instance.lodId),
@@ -764,49 +782,71 @@ function traverseLodTrees({
     keyInstances.map(([_key, instance]) => instance.coneFoveate),
   );
 
-  const lodFunction =
-    traverseMode === "dynamic"
-      ? dynamic_traverse_lod_trees
-      : traverse_lod_trees;
-  const result = lodFunction(
-    maxSplats,
-    pixelScaleLimit,
-    lastPixelLimit,
-    lodIds,
-    rootPages,
-    viewToObjects,
-    lodScales,
-    behindFoveates,
-    coneFoveates,
-    coneFov0s,
-    coneFovs,
-  ) as {
-    instanceIndices: {
-      lodId: number;
-      numSplats: number;
-      indices: Uint32Array;
-    }[];
-    chunks: [number, number][];
-    pixelLimit?: number;
+  // The rendered cut updates incrementally; the raycast cut is small and
+  // rebuilt each time so it doesn't disturb the rendered one.
+  const traverse = (budget: number, incremental: boolean) => {
+    const args = [
+      budget,
+      pixelScaleLimit,
+      lastPixelLimit,
+      lodIds,
+      rootPages,
+      viewToObjects,
+      lodScales,
+      behindFoveates,
+      coneFoveates,
+      coneFov0s,
+      coneFovs,
+    ] as const;
+    const result = (
+      traverseMode === "dynamic"
+        ? dynamic_traverse_lod_trees(...args)
+        : traverse_lod_trees(...args, incremental)
+    ) as {
+      instanceIndices: {
+        lodId: number;
+        numSplats: number;
+        indices: Uint32Array;
+      }[];
+      chunks: [number, number][];
+      pixelLimit?: number;
+      unfinished?: boolean;
+    };
+    const keyIndices: InstanceIndices = {};
+    keyInstances.forEach(([key], index) => {
+      keyIndices[key] = result.instanceIndices[index];
+    });
+    return { ...result, keyIndices };
   };
-  const { instanceIndices, chunks, pixelLimit } = result;
 
-  const indices = keyInstances.reduce(
-    (indices, [key, _instance], index) => {
-      indices[key] = instanceIndices[index];
-      return indices;
-    },
-    {} as Record<
-      string,
-      { lodId: number; numSplats: number; indices: Uint32Array }
-    >,
-  );
-  // console.log(`traverseLodTrees: instanceIndices=${instanceIndices.length}`);
-  // console.log(`traverseLodTrees: chunks=${chunks.length}`, JSON.stringify(chunks));
+  let keyIndices: InstanceIndices = {};
+  let chunks: [number, number][] = [];
+  let pixelLimit: number | undefined;
+  let unfinished = false;
+  if (!raycastOnly) {
+    const rendered = traverse(maxSplats, incremental);
+    ({ keyIndices, chunks, pixelLimit } = rendered);
+    unfinished = rendered.unfinished ?? false;
+    lastRenderedSplats = Object.values(keyIndices).reduce(
+      (sum, { numSplats }) => sum + numSplats,
+      0,
+    );
+  }
+
+  let raycastIndices: InstanceIndices | undefined;
+  if (raycastSplats) {
+    raycastIndices = traverse(
+      Math.min(raycastSplats, Math.round(lastRenderedSplats * 0.1)),
+      false,
+    ).keyIndices;
+  }
+
   return {
-    keyIndices: indices,
+    keyIndices,
     chunks,
     pixelLimit,
+    raycastIndices,
+    unfinished,
   };
 }
 

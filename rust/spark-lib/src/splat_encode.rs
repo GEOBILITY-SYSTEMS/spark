@@ -179,8 +179,29 @@ pub fn encode_ext_splat_scale(ext_b: &mut [u32], scale: [f32; 3]) {
 }
 
 pub fn decode_ext_splat_scale(ext_b: &[u32]) -> [f32; 3] {
+    let table = ln_f16_to_scale_table();
     [(ext_b[1] >> 16) as u16, ext_b[2] as u16, (ext_b[2] >> 16) as u16]
-        .map(|x| f16::from_bits(x as u16).to_f32().exp())
+        .map(|x| table[x as usize])
+}
+
+/// exp() of every f16 log-scale. WebAssembly has no exp instruction and the
+/// software fallback dominated chunk decoding.
+fn ln_f16_to_scale_table() -> &'static [f32; 65536] {
+    static TABLE: std::sync::OnceLock<Box<[f32; 65536]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = Box::new([0.0f32; 65536]);
+        for (bits, value) in table.iter_mut().enumerate() {
+            *value = f16::from_bits(bits as u16).to_f32().exp();
+        }
+        table
+    })
+}
+
+fn oct888_angle_table() -> &'static [(f32, f32); 256] {
+    static TABLE: std::sync::OnceLock<[(f32, f32); 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        std::array::from_fn(|r| (r as f32 / 255.0 * 0.5 * std::f32::consts::PI).sin_cos())
+    })
 }
 
 pub fn encode_ext_splat_quat(ext_b: &mut [u32], quat_xyzw: [f32; 4]) {
@@ -226,8 +247,7 @@ pub fn decode_quat_oct888([u, v, r]: [u8; 3]) -> [f32; 4] {
     let length = (x * x + y * y + z * z).sqrt();
     let axis = [x / length, y / length, z / length];
 
-    let half_theta = r as f32 / 255.0 * 0.5 * std::f32::consts::PI;
-    let (s, w) = half_theta.sin_cos();
+    let (s, w) = oct888_angle_table()[r as usize];
     [axis[0] * s, axis[1] * s, axis[2] * s, w]
 }
 

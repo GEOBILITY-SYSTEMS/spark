@@ -42,3 +42,30 @@ test("registered generators receive timer deltas and edits, respecting visibilit
   expect(excluded.frameUpdate).not.toHaveBeenCalled();
   timer.dispose();
 });
+
+test("accumulators grow geometrically and allocate the LoD capacity hint once the selection is a quarter of it", () => {
+  const hinted = new SplatAccumulator();
+  expect(
+    hinted.ensureGenerate({ maxSplats: 10_000, capacityHint: 2_000_000 }),
+  ).toBe(true);
+  expect(hinted.maxSplats).toBeLessThan(500_000);
+  hinted.ensureGenerate({ maxSplats: 500_000, capacityHint: 2_000_000 });
+  expect(hinted.maxSplats).toBeGreaterThanOrEqual(2_000_000);
+  expect(
+    hinted.ensureGenerate({ maxSplats: 1_900_000, capacityHint: 2_000_000 }),
+  ).toBe(false);
+
+  const growing = new SplatAccumulator();
+  growing.ensureGenerate({ maxSplats: 10_000 });
+  const initial = growing.maxSplats;
+  expect(growing.ensureGenerate({ maxSplats: initial + 1 })).toBe(true);
+  expect(growing.maxSplats).toBeGreaterThanOrEqual(2 * initial);
+
+  const layer = 2048 * 2048;
+  const large = new SplatAccumulator();
+  large.ensureGenerate({ maxSplats: 3_000_000 });
+  large.ensureGenerate({ maxSplats: 3_100_000 });
+  expect(large.maxSplats).toBe(layer);
+
+  for (const accumulator of [hinted, growing, large]) accumulator.dispose();
+});

@@ -160,4 +160,10 @@ export class SplatWorkerPool {
   }
 }
 
-export const workerPool = new SplatWorkerPool();
+// Chunk decoding for streamed LoD is CPU bound and runs here; use the spare
+// cores (keeping a few for the main thread, sort and LoD workers).
+const hardwareThreads =
+  typeof navigator !== "undefined" ? (navigator.hardwareConcurrency ?? 4) : 4;
+export const workerPool = new SplatWorkerPool(
+  Math.max(4, Math.min(8, hardwareThreads - 4)),
+);

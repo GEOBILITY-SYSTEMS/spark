@@ -1189,11 +1189,13 @@ fn encode_ln_0r8(data: &[f32], dims: usize, count: usize, zero: f32, min: f32, m
 }
 
 fn decode_ln_0r8(data: &[u8], dims: usize, count: usize, min: f32, max: f32) -> Vec<f32> {
+    // 256 possible codes; WebAssembly has no exp instruction, so tabulate.
+    let table: [f32; 256] = std::array::from_fn(|code| decode_scale8(code as u8, min, max));
     let mut result = Vec::with_capacity(dims * count);
     for i in 0..count {
         let mut index = i;
         for _ in 0..dims {
-            result.push(decode_scale8(data[index], min, max));
+            result.push(table[data[index] as usize]);
             index += count;
         }
     }
