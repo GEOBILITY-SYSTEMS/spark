@@ -146,12 +146,7 @@ type InstanceIndices = Record<string, {
     numSplats: number;
     indices: Uint32Array;
 }>;
-/**
- * Applies pending tree updates, traverses, and optionally traverses again with
- * a small budget for raycasting, all in one round trip: the main thread may be
- * busy for tens of milliseconds before it handles each reply.
- */
-declare function traverseLodTrees({ maxSplats, pixelScaleLimit, lastPixelLimit, instances, traverseMode, lodTreeUpdates, raycastSplats, incremental, }: {
+declare function traverseLodTrees({ maxSplats, pixelScaleLimit, lastPixelLimit, instances, traverseMode, lodTreeUpdates, raycastSplats, raycastOnly, incremental, }: {
     maxSplats: number;
     pixelScaleLimit: number;
     lastPixelLimit?: number;
@@ -169,12 +164,15 @@ declare function traverseLodTrees({ maxSplats, pixelScaleLimit, lastPixelLimit, 
     traverseMode: "dynamic" | "standard";
     lodTreeUpdates?: LodTreeRange[];
     raycastSplats?: number;
+    /** Refresh only the raycast cut, leaving the rendered one as it is. */
+    raycastOnly?: boolean;
     incremental?: boolean;
 }): {
     keyIndices: InstanceIndices;
     chunks: [number, number][];
     pixelLimit: number | undefined;
     raycastIndices: InstanceIndices | undefined;
+    unfinished: boolean;
 };
 declare function getLodTreeLevel({ lodId, level, }: {
     lodId: number;

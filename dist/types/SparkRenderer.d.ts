@@ -146,7 +146,8 @@ export interface SparkRendererOptions {
      * When the view changes while a sort runs, regenerate splats for sorting:
      * "ahead" once, timed to finish just before the running sort completes so
      * the next sort starts right away; "never" only after the sort completes;
-     * "always" on every frame.
+     * "always" on every frame. This only paces regeneration for a moving
+     * camera; a change of a generator's version still regenerates every frame.
      * @default "ahead"
      */
     regenerateDuringSort?: "ahead" | "never" | "always";
@@ -155,7 +156,8 @@ export interface SparkRendererOptions {
      * together are spread across frames instead of uploading in one frame. A
      * chunk that lands in a free page uploads right away; one that replaces an
      * evicted page uploads with the next LoD update, one page per task. Changes
-     * take effect on the next frame, and values below 1 count as 1.
+     * take effect on the next frame. Fractions round down and values below 1
+     * count as 1.
      * @default 4
      */
     lodPagesPerFrame?: number;
@@ -223,8 +225,9 @@ export interface SparkRendererOptions {
     /**
      * Number of parallel chunk fetchers for LoD. Decoding runs within a shared pool
      * of 4 to 8 background WebWorker threads (sized from hardwareConcurrency), so
-     * setting it above the pool size has no effect. The default leaves one spare
-     * worker for other loading/decoding tasks.
+     * setting it above the pool size doesn't speed up decoding, though downloads
+     * start before a worker is free and still run concurrently. The default
+     * leaves one spare worker for other loading/decoding tasks.
      * @default pool size - 1
      */
     numLodFetchers?: number;

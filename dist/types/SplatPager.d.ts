@@ -62,6 +62,7 @@ export declare class PagedSplats implements SplatSource {
      * started, or `isCurrent` turned false meanwhile.
      */
     updateChunked(numSplats: number, indices: Uint32Array, isCurrent?: () => boolean): Promise<boolean>;
+    private stopRestoring;
     /**
      * Uploads the current indices again. Runs on `webglcontextrestored`, after
      * Three.js' own handler, which was added first.
@@ -134,6 +135,12 @@ export declare class SplatPager {
     pagesPerFrame: number;
     onUpdate?: () => void;
     fetchPause: number;
+    /**
+     * True while a renderer uploads a LoD result's refilled pages and indices.
+     * Until both are in, other renderers sharing the pager must not generate,
+     * or they would read refilled pages through the old indices.
+     */
+    applying: boolean;
     private framePages;
     private disposed;
     splatsChunkToPage: Map<PagedSplats, ({
@@ -222,7 +229,10 @@ export declare class SplatPager {
     private newUint32ArrayTexture;
     driveFetchers(): void;
     private allocateFreeable;
+    private pageBudget;
     private backlogFull;
+    /** Pages whose contents the next `processUploads` replaces. */
+    replacedPages(): Set<number>;
     /**
      * Starts a new frame's paging budget and pages in chunks that waited for it.
      */
