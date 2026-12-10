@@ -213,6 +213,7 @@ export declare function yieldTask(): Promise<void>;
 /**
  * Uploads rows of a RGBA32UI texture in pieces of TRANSFER_CHUNK_BYTES,
  * yielding between them. Returns false if `isValid` turned false meanwhile.
+ * Starts over if the WebGL context was restored meanwhile.
  */
 export declare function uploadU32DataTextureRowsChunked(renderer: THREE.WebGLRenderer, texture: THREE.Texture, width: number, rows: number, data: Uint32Array, isValid?: () => boolean): Promise<boolean>;
 export {};
