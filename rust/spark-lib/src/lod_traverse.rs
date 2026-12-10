@@ -8,6 +8,7 @@
 
 use glam::Vec3A;
 use half::f16;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LodSplat {
@@ -120,7 +121,13 @@ pub struct LodTraverseStats {
     pub output_size: usize,
     pub frontier_size: usize,
     pub leaf_count: usize,
+    /// False if an incremental cut stopped before settling; another update
+    /// from the same view continues it.
+    pub finished: bool,
 }
+
+/// Instance indices are stored in 16 bits.
+pub const MAX_INSTANCES: usize = 1 << 16;
 
 const MANTISSA_BUCKET_BITS: u32 = 5;
 const BUCKET_SHIFT: u32 = 23 - MANTISSA_BUCKET_BITS;
@@ -153,6 +160,7 @@ struct FrontierEntry {
 #[derive(Default)]
 pub(crate) struct ChunkMarks {
     tables: Vec<(u32, Vec<u32>)>,
+    table_of_lod_id: HashMap<u32, usize>,
     epoch: u32,
 }
 
@@ -166,15 +174,18 @@ impl ChunkMarks {
             }
             self.epoch = 1;
         }
-        self.tables.retain(|&(lod_id, _)| instances.iter().any(|instance| instance.lod_id == lod_id));
+        let lod_ids: HashSet<u32> = instances.iter().map(|instance| instance.lod_id).collect();
+        if self.tables.iter().any(|(lod_id, _)| !lod_ids.contains(lod_id)) {
+            self.tables.retain(|(lod_id, _)| lod_ids.contains(lod_id));
+            self.table_of_lod_id = self.tables.iter().enumerate().map(|(table, &(lod_id, _))| (lod_id, table)).collect();
+        }
         instances
             .iter()
-            .map(|instance| match self.tables.iter().position(|&(lod_id, _)| lod_id == instance.lod_id) {
-                Some(table) => table,
-                None => {
+            .map(|instance| {
+                *self.table_of_lod_id.entry(instance.lod_id).or_insert_with(|| {
                     self.tables.push((instance.lod_id, Vec::new()));
                     self.tables.len() - 1
-                }
+                })
             })
             .collect()
     }
@@ -277,6 +288,7 @@ impl LodTraverser {
             // Entries in one bucket have near-equal priority, so expand a small
             // batch together. Touching every entry's first child up front lets
             // the CPU overlap those cache misses instead of serializing them.
+            let batch_top = top;
             let bucket = &mut buckets[top];
             let batch_len = bucket.len().min(BATCH_SIZE);
             for (slot, entry) in batch.iter_mut().zip(bucket.drain(bucket.len() - batch_len..).rev()) {
@@ -368,6 +380,15 @@ impl LodTraverser {
                 }
 
                 num_splats = new_num_splats;
+
+                // A child outranking the batch goes first, as in an exact
+                // priority queue; the rest of the batch waits in its bucket.
+                if top > batch_top {
+                    for remaining in &batch[batch_index + 1..batch_len] {
+                        buckets[bucket_index(remaining.pixel_scale)].push(*remaining);
+                    }
+                    continue 'traversal;
+                }
             }
         }
 
@@ -379,7 +400,7 @@ impl LodTraverser {
         }
         let frontier_size = outputs.iter().map(Vec::len).sum::<usize>() - output_size;
 
-        LodTraverseStats { min_pixel_scale, output_size, frontier_size, leaf_count }
+        LodTraverseStats { min_pixel_scale, output_size, frontier_size, leaf_count, finished: true }
     }
 }
 
@@ -504,6 +525,44 @@ mod tests {
 
     fn identity_pages(tree: &Tree) -> Vec<u32> {
         (0..tree.splats.len().div_ceil(65536) as u32).collect()
+    }
+
+    #[test]
+    fn expands_a_newly_exposed_higher_priority_node_before_the_rest_of_its_batch() {
+        let leaf = |z: f32| LodSplat::new(Vec3A::new(0.0, 0.0, z), 0.01, 0, 0);
+        // Nodes 1 and 2 share a bucket; splitting 2 exposes node 3, which
+        // outranks 1 and must take the budget first.
+        let splats = vec![
+            LodSplat::new(Vec3A::new(0.0, 0.0, 10.0), 100.0, 1, 2),
+            LodSplat::new(Vec3A::new(0.01, 0.0, 10.0), 2.0, 5, 2),
+            LodSplat::new(Vec3A::new(0.0, 0.0, 10.0), 2.0, 3, 2),
+            LodSplat::new(Vec3A::new(0.0, 0.0, 0.5), 1.0, 7, 2),
+            leaf(10.0),
+            leaf(10.0),
+            leaf(10.0),
+            leaf(0.5),
+            leaf(0.5),
+        ];
+        let pages = [0u32];
+        let instance = LodTraverseInstance {
+            lod_id: 1,
+            splats: &splats,
+            chunk_to_page: &pages,
+            root_index: 0,
+            origin: Vec3A::ZERO,
+            forward: Vec3A::Z,
+            lod_scale: 1.0,
+            behind_foveate: 1.0,
+            cone_foveate: 1.0,
+            cone_dot0: 0.0,
+            cone_dot: 0.0,
+        };
+        assert_eq!(bucket_index(instance.pixel_scale(&splats[1])), bucket_index(instance.pixel_scale(&splats[2])));
+        let mut traverser = LodTraverser::new();
+        traverser.traverse(std::slice::from_ref(&instance), 4, 1.0e-3);
+        let mut output = traverser.outputs[0].clone();
+        output.sort_unstable();
+        assert_eq!(output, [1, 4, 7, 8]);
     }
 
     #[test]

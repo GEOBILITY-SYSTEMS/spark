@@ -128,11 +128,7 @@ export class PagedSplats implements SplatSource {
   }
 
   dispose() {
-    this.restoreTarget?.removeEventListener(
-      "webglcontextrestored",
-      this.restoreIndices,
-    );
-    this.restoreTarget = undefined;
+    this.stopRestoring();
     for (const texture of this.indicesTextures) {
       texture.dispose();
     }
@@ -359,17 +355,19 @@ export class PagedSplats implements SplatSource {
     this.updateId += 1;
     this.numSplats = 0;
     this.dynoNumSplats.value = 0;
+    this.indices = new Uint32Array(0);
+    this.stopRestoring();
   }
 
   update(numSplats: number, indices: Uint32Array) {
     this.updateId += 1;
     const usedRows = Math.ceil(numSplats / 16384);
-    indices = padIndices(indices, usedRows);
+    const padded = padIndices(indices, usedRows);
     const { renderer, texture } = this.backIndicesTexture(usedRows);
     if (usedRows > 0) {
-      uploadU32DataTextureRows(renderer, texture, 4096, usedRows, indices);
+      uploadU32DataTextureRows(renderer, texture, 4096, usedRows, padded);
     }
-    this.commitIndices(numSplats, indices, texture);
+    this.commitIndices(numSplats, padded, texture);
   }
 
   /**
@@ -384,8 +382,11 @@ export class PagedSplats implements SplatSource {
     isCurrent: () => boolean = () => true,
   ) {
     const updateId = ++this.updateId;
+    if (!isCurrent()) {
+      return false;
+    }
     const usedRows = Math.ceil(numSplats / 16384);
-    indices = padIndices(indices, usedRows);
+    const padded = padIndices(indices, usedRows);
     const { renderer, texture } = this.backIndicesTexture(usedRows);
     const isValid = () =>
       this.updateId === updateId &&
@@ -396,14 +397,22 @@ export class PagedSplats implements SplatSource {
       texture,
       4096,
       usedRows,
-      indices,
+      padded,
       isValid,
     );
     if (!uploaded || !isValid()) {
       return false;
     }
-    this.commitIndices(numSplats, indices, texture);
+    this.commitIndices(numSplats, padded, texture);
     return true;
+  }
+
+  private stopRestoring() {
+    this.restoreTarget?.removeEventListener(
+      "webglcontextrestored",
+      this.restoreIndices,
+    );
+    this.restoreTarget = undefined;
   }
 
   /**
@@ -432,10 +441,7 @@ export class PagedSplats implements SplatSource {
     this.dynoIndices.value = texture;
     const canvas = this.pager?.renderer.domElement;
     if (canvas && canvas !== this.restoreTarget) {
-      this.restoreTarget?.removeEventListener(
-        "webglcontextrestored",
-        this.restoreIndices,
-      );
+      this.stopRestoring();
       canvas.addEventListener("webglcontextrestored", this.restoreIndices);
       this.restoreTarget = canvas;
     }
@@ -654,6 +660,12 @@ export class SplatPager {
   pagesPerFrame: number;
   onUpdate?: () => void;
   fetchPause = 0;
+  /**
+   * True while a renderer uploads a LoD result's refilled pages and indices.
+   * Until both are in, other renderers sharing the pager must not generate,
+   * or they would read refilled pages through the old indices.
+   */
+  applying = false;
   private framePages = 0;
   private disposed = false;
 
@@ -1315,14 +1327,25 @@ export class SplatPager {
     return page;
   }
 
+  // Whole pages, at least one, so queued chunks always advance; anything
+  // that isn't a number keeps the standalone default of no limit.
+  private pageBudget() {
+    const pages = Math.floor(this.pagesPerFrame);
+    return Number.isNaN(pages) ? Number.POSITIVE_INFINITY : Math.max(1, pages);
+  }
+
   // Decoded chunks wait for frames to page them in; while no frames run
   // (a hidden tab), fetching further ahead would only hold more of them.
   private backlogFull() {
-    const pagesPerFrame = Math.max(1, this.pagesPerFrame);
     return (
       this.fetched.length + this.fetchers.length >=
-      this.numFetchers + 2 * pagesPerFrame
+      this.numFetchers + 2 * this.pageBudget()
     );
+  }
+
+  /** Pages whose contents the next `processUploads` replaces. */
+  replacedPages() {
+    return new Set(this.readyUploads.map(({ page }) => page));
   }
 
   /**
@@ -1342,8 +1365,7 @@ export class SplatPager {
   private processFetched() {
     if (this.disposed) return;
     const now = performance.now();
-    // At least one page per frame, so that queued chunks always advance.
-    const pagesPerFrame = Math.max(1, this.pagesPerFrame);
+    const pagesPerFrame = this.pageBudget();
     while (this.fetched.length > 0) {
       if (this.framePages >= pagesPerFrame) {
         // Request the frame that continues paging in the rest.

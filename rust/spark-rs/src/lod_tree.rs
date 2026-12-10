@@ -2,12 +2,11 @@ use std::{array, cell::{Ref, RefCell}, rc::Rc};
 
 use ahash::AHashMap;
 use glam::Vec3A;
-use half::f16;
 use itertools::izip;
 use js_sys::{Array, Object, Reflect, Uint32Array};
 use ordered_float::OrderedFloat;
 use spark_lib::lod_cut::LodCut;
-use spark_lib::lod_traverse::{LodSplat, LodTraverseInstance, LodTraverser};
+use spark_lib::lod_traverse::{LodSplat, LodTraverseInstance, LodTraverser, MAX_INSTANCES};
 use wasm_bindgen::prelude::*;
 
 const MAX_SPLAT_CHUNK: usize = 65536;
@@ -146,16 +145,7 @@ fn set_lod_tree_data(state: &mut LodState, lod_id: u32, page_base: u32, _chunk_b
         for i in 0..chunk {
             let i4 = i * 4;
             let words: [u32; 4] = array::from_fn(|j| buffer[i4 as usize + j]);
-            let center = [
-                f16::from_bits((words[0] & 0xffff) as u16),
-                f16::from_bits((words[0] >> 16) as u16),
-                f16::from_bits((words[1] & 0xffff) as u16),
-            ];
-            let size = f16::from_bits((words[1] >> 16) as u16);
-            let child_count = (words[2] & 0xffff) as u16;
-            let child_start = words[3];
-
-            splats[(page_base + index + i) as usize] = LodSplat::new_f16(center, size, child_start, child_count);
+            splats[(page_base + index + i) as usize] = LodSplat::from_words(words);
         }
         index += chunk;
     }
@@ -232,9 +222,6 @@ pub fn update_lod_trees(lod_ids: &[u32], page_bases: &[u32], chunk_bases: &[u32]
         for (&lod_id, &page_base, &chunk_base, &count, lod_tree_data) in izip!(lod_ids, page_bases, chunk_bases, counts, lod_trees.iter()) {
             let pages = count.div_ceil(65536);
             let base_page = page_base >> 16;
-            for page in 0..pages {
-                state.cut.invalidate_page(base_page + page);
-            }
             let lod_tree = state.lod_trees.get_mut(&lod_id).unwrap();
             let base_chunk = chunk_base >> 16;
 
@@ -258,6 +245,12 @@ pub fn update_lod_trees(lod_ids: &[u32], page_bases: &[u32], chunk_bases: &[u32]
 
                 let lod_tree_data = Uint32Array::from(lod_tree_data);
                 set_lod_tree_data(state, lod_id, page_base, chunk_base, count, &lod_tree_data);
+            }
+            // The cut identifies page storage by the splat array's address, as
+            // its instances see it once the data is in place.
+            let storage = state.lod_trees[&lod_id].splats.borrow().as_ptr() as usize;
+            for page in 0..pages {
+                state.cut.invalidate_page(storage, base_page + page);
             }
         }
 
@@ -363,6 +356,9 @@ pub fn traverse_lod_trees(
 ) -> anyhow::Result<Object, JsValue> {
     let max_splats = max_splats as usize;
     let num_instances = lod_ids.len();
+    if num_instances > MAX_INSTANCES {
+        return Err(JsValue::from_str("Too many LoD instances"));
+    }
     if view_to_objects.len() != num_instances * 16 {
         return Err(JsValue::from_str("Invalid view_to_objects length"));
     }
@@ -448,6 +444,7 @@ pub fn traverse_lod_trees(
         Reflect::set(&result, &JsValue::from_str("outputSize"), &JsValue::from(stats.output_size)).unwrap();
         Reflect::set(&result, &JsValue::from_str("frontierSize"), &JsValue::from(stats.frontier_size)).unwrap();
         Reflect::set(&result, &JsValue::from_str("leafCount"), &JsValue::from(stats.leaf_count)).unwrap();
+        Reflect::set(&result, &JsValue::from_str("unfinished"), &JsValue::from(!stats.finished)).unwrap();
         Ok(result)
     })
 }

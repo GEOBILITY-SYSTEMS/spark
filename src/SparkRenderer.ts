@@ -13,13 +13,13 @@ import { SPLAT_TEX_HEIGHT, SPLAT_TEX_WIDTH } from "./defines";
 import { SPARK_ENABLE_HOOKS, sparkHook } from "./hooks";
 import { getShaders } from "./shaders";
 import {
+  TRANSFER_CHUNK_BYTES,
   isAndroid,
   isIos,
   isMobile,
   isObjectVisible,
   isOculus,
   isVisionPro,
-  TRANSFER_CHUNK_BYTES,
   uploadU32DataTextureRows,
   uploadU32DataTextureRowsChunked,
 } from "./utils";
@@ -169,7 +169,8 @@ export interface SparkRendererOptions {
    * When the view changes while a sort runs, regenerate splats for sorting:
    * "ahead" once, timed to finish just before the running sort completes so
    * the next sort starts right away; "never" only after the sort completes;
-   * "always" on every frame.
+   * "always" on every frame. This only paces regeneration for a moving
+   * camera; a change of a generator's version still regenerates every frame.
    * @default "ahead"
    */
   regenerateDuringSort?: "ahead" | "never" | "always";
@@ -178,7 +179,8 @@ export interface SparkRendererOptions {
    * together are spread across frames instead of uploading in one frame. A
    * chunk that lands in a free page uploads right away; one that replaces an
    * evicted page uploads with the next LoD update, one page per task. Changes
-   * take effect on the next frame, and values below 1 count as 1.
+   * take effect on the next frame. Fractions round down and values below 1
+   * count as 1.
    * @default 4
    */
   lodPagesPerFrame?: number;
@@ -249,8 +251,9 @@ export interface SparkRendererOptions {
   /**
    * Number of parallel chunk fetchers for LoD. Decoding runs within a shared pool
    * of 4 to 8 background WebWorker threads (sized from hardwareConcurrency), so
-   * setting it above the pool size has no effect. The default leaves one spare
-   * worker for other loading/decoding tasks.
+   * setting it above the pool size doesn't speed up decoding, though downloads
+   * start before a worker is free and still run concurrently. The default
+   * leaves one spare worker for other loading/decoding tasks.
    * @default pool size - 1
    */
   numLodFetchers?: number;
@@ -853,6 +856,13 @@ export class SparkRenderer extends THREE.Mesh {
       this.lodWorker = null;
     }
     if (this.pager) {
+      // Paged splats drawing from this pager have nothing left to draw, and
+      // must not stay reachable from the canvas through restore listeners.
+      for (const splats of this.lodIds.keys()) {
+        if (splats instanceof PagedSplats && splats.pager === this.pager) {
+          splats.clear();
+        }
+      }
       this.pager.dispose();
       this.pager = undefined;
     }
@@ -1161,8 +1171,10 @@ export class SparkRenderer extends THREE.Mesh {
       );
     }
     this.lastUpdateTime = updateTime;
-    if (this.pager) {
+    if (this.pager && this.enableDriveLod) {
+      // Synchronized before beginFrame(), which may restart fetching.
       this.pager.pagesPerFrame = this.lodPagesPerFrame;
+      this.pager.autoDrive = this.enableLodFetching;
       this.pager.beginFrame();
     }
 
@@ -1246,7 +1258,15 @@ export class SparkRenderer extends THREE.Mesh {
       doUpdate = false;
     }
 
-    if (this.lodApplying) {
+    if (
+      this.lodApplying ||
+      visibleGenerators.some(
+        (generator) =>
+          generator instanceof SplatMesh && generator.paged?.pager?.applying,
+      )
+    ) {
+      // A LoD result is half uploaded, possibly by the renderer driving a
+      // pager this one shares (portals): refilled pages and old indices.
       doUpdate = false;
     }
 
@@ -1518,11 +1538,8 @@ export class SparkRenderer extends THREE.Mesh {
       viewQuat.copy(this.lodQuatOverride).normalize();
     }
 
-    if (
-      this.raycastStale &&
-      performance.now() - this.lastLodRaycastTime >= this.lodRaycastIntervalMs
-    ) {
-      this.lodDirty = true;
+    if (!this.lodRaycast) {
+      this.raycastStale = false;
     }
 
     if (this.lastLod) {
@@ -1756,6 +1773,23 @@ export class SparkRenderer extends THREE.Mesh {
       );
       this.currentLod = this.lastLod;
       this.setDirty();
+    } else if (
+      this.lodRaycast &&
+      this.raycastStale &&
+      performance.now() - this.lastLodRaycastTime >= this.lodRaycastIntervalMs
+    ) {
+      // Only the raycast cut is due: refresh it without republishing (and
+      // regenerating and sorting) the unchanged rendered cut.
+      await this.updateLodInstances(
+        worker,
+        new THREE.Vector3(),
+        lodMeshes,
+        maxSplats,
+        viewPos,
+        viewQuat,
+        pixelScaleLimit,
+        true,
+      );
     }
 
     if (SPARK_ENABLE_HOOKS) {
@@ -1797,6 +1831,7 @@ export class SparkRenderer extends THREE.Mesh {
     viewPos: THREE.Vector3,
     viewQuat: THREE.Quaternion,
     pixelScaleLimit: number,
+    raycastOnly = false,
   ) {
     // Commented out because it makes LoDing less stable
     // viewPos.add(deltaPred);
@@ -1868,6 +1903,22 @@ export class SparkRenderer extends THREE.Mesh {
       this.lastLodRaycastTime = performance.now();
       this.raycastStale = false;
     }
+    if (raycastOnly) {
+      const { raycastIndices } = await worker.call("traverseLodTrees", {
+        maxSplats,
+        pixelScaleLimit,
+        instances,
+        traverseMode: this.lodTraverseMode,
+        raycastSplats: this.lodRaycast,
+        raycastOnly: true,
+      });
+      if (this.closing) return;
+      for (const [uuid, countIndices] of Object.entries(raycastIndices ?? {})) {
+        const mesh = uuidToMesh.get(uuid) as SplatMesh;
+        mesh.raycastIndices = countIndices;
+      }
+      return;
+    }
     const lodTreeUpdates = this.lodUpdates;
     this.lodUpdates = [];
     if (this.lodRaycast && !raycast) {
@@ -1896,16 +1947,34 @@ export class SparkRenderer extends THREE.Mesh {
     });
     this.lastTraverseTime = performance.now() - traverseStart;
 
-    const { keyIndices, chunks, pixelLimit, raycastIndices } = result;
+    const { keyIndices, chunks, pixelLimit, raycastIndices, unfinished } =
+      result;
     this.lastPixelLimit = pixelLimit;
+    if (unfinished) {
+      // The cut stopped before settling; the next update continues it.
+      this.lodDirty = true;
+    }
 
+    const replaced = this.pager?.replacedPages();
+    if (replaced && replaced.size > 0) {
+      // Cached raycast indices into refilled pages would pick other chunks.
+      for (const { mesh } of this.lodMeshes) {
+        if (mesh.paged && mesh.raycastIndices) {
+          dropPagedIndices(mesh.raycastIndices, replaced);
+        }
+      }
+    }
+
+    const pager = this.pager;
     this.lodApplying = true;
+    if (pager) pager.applying = true;
     this.lodApply = (async () => {
       try {
-        await this.pager?.processUploadsChunked();
+        await pager?.processUploadsChunked();
         await this.updateLodIndices(uuidToMesh, keyIndices);
       } finally {
         this.lodApplying = false;
+        if (pager) pager.applying = false;
         this.setDirty();
       }
     })();
@@ -2027,8 +2096,7 @@ export class SparkRenderer extends THREE.Mesh {
           numSplats,
           indices,
           () =>
-            !this.closing &&
-            this.pager?.splatsChunkToPage.has(paged) === true,
+            !this.closing && this.pager?.splatsChunkToPage.has(paged) === true,
         );
         if (!applied) {
           continue;
@@ -2548,4 +2616,20 @@ function isObjectInScene(object: THREE.Object3D, scene: THREE.Scene) {
 
 function smooth(average: number, sample: number) {
   return average === 0 ? sample : average + 0.25 * (sample - average);
+}
+
+/** Removes the entries pointing into the given pages, keeping the rest in order. */
+function dropPagedIndices(
+  raycast: { numSplats: number; indices: Uint32Array },
+  pages: Set<number>,
+) {
+  const { indices } = raycast;
+  let kept = 0;
+  for (let i = 0; i < raycast.numSplats; i++) {
+    const index = indices[i];
+    if (!pages.has(index >>> 16)) {
+      indices[kept++] = index;
+    }
+  }
+  raycast.numSplats = kept;
 }

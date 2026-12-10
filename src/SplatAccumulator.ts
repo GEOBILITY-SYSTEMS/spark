@@ -168,9 +168,7 @@ export class SplatAccumulator {
 
     // The packed Gsplats are stored in a 2D array texture of max size
     // 2048 x 2048 x 2048, one RGBA32UI pixel = 4 uint32 = one Gsplat
-    const textureSize = getTextureSize(
-      Math.max(maxSplats ?? 1, hint, grown),
-    );
+    const textureSize = getTextureSize(Math.max(maxSplats ?? 1, hint, grown));
     const { width, height, depth } = textureSize;
     this.maxSplats = textureSize.maxSplats;
     this.target = new THREE.WebGLArrayRenderTarget(width, height, depth, {

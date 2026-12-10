@@ -709,6 +709,9 @@ type InstanceIndices = Record<
  * a small budget for raycasting, all in one round trip: the main thread may be
  * busy for tens of milliseconds before it handles each reply.
  */
+// Size of the last rendered cut, which sizes a raycast-only refresh.
+let lastRenderedSplats = 0;
+
 function traverseLodTrees({
   maxSplats,
   pixelScaleLimit,
@@ -717,6 +720,7 @@ function traverseLodTrees({
   traverseMode,
   lodTreeUpdates,
   raycastSplats,
+  raycastOnly = false,
   incremental = true,
 }: {
   maxSplats: number;
@@ -739,6 +743,8 @@ function traverseLodTrees({
   traverseMode: "dynamic" | "standard";
   lodTreeUpdates?: LodTreeRange[];
   raycastSplats?: number;
+  /** Refresh only the raycast cut, leaving the rendered one as it is. */
+  raycastOnly?: boolean;
   incremental?: boolean;
 }) {
   if (lodTreeUpdates && lodTreeUpdates.length > 0) {
@@ -804,6 +810,7 @@ function traverseLodTrees({
       }[];
       chunks: [number, number][];
       pixelLimit?: number;
+      unfinished?: boolean;
     };
     const keyIndices: InstanceIndices = {};
     keyInstances.forEach(([key], index) => {
@@ -812,16 +819,24 @@ function traverseLodTrees({
     return { ...result, keyIndices };
   };
 
-  const { keyIndices, chunks, pixelLimit } = traverse(maxSplats, incremental);
-
-  let raycastIndices: InstanceIndices | undefined;
-  if (raycastSplats) {
-    const totalSplats = Object.values(keyIndices).reduce(
+  let keyIndices: InstanceIndices = {};
+  let chunks: [number, number][] = [];
+  let pixelLimit: number | undefined;
+  let unfinished = false;
+  if (!raycastOnly) {
+    const rendered = traverse(maxSplats, incremental);
+    ({ keyIndices, chunks, pixelLimit } = rendered);
+    unfinished = rendered.unfinished ?? false;
+    lastRenderedSplats = Object.values(keyIndices).reduce(
       (sum, { numSplats }) => sum + numSplats,
       0,
     );
+  }
+
+  let raycastIndices: InstanceIndices | undefined;
+  if (raycastSplats) {
     raycastIndices = traverse(
-      Math.min(raycastSplats, Math.round(totalSplats * 0.1)),
+      Math.min(raycastSplats, Math.round(lastRenderedSplats * 0.1)),
       false,
     ).keyIndices;
   }
@@ -831,6 +846,7 @@ function traverseLodTrees({
     chunks,
     pixelLimit,
     raycastIndices,
+    unfinished,
   };
 }
 

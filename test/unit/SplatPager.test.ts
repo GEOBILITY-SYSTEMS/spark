@@ -1,7 +1,7 @@
 import type * as THREE from "three";
 import { expect, test, vi } from "vitest";
-import { SplatFileType } from "../../src/defines";
 import { PagedSplats, SplatPager } from "../../src/SplatPager";
+import { SplatFileType } from "../../src/defines";
 
 function createPagedSplats() {
   const gl = {
@@ -265,4 +265,44 @@ test("Standalone paged splats upload their indices again after a context restore
   gl.texSubImage2D.mockClear();
   renderer.domElement.dispatchEvent(new Event("webglcontextrestored"));
   expect(gl.texSubImage2D).not.toHaveBeenCalled();
+});
+
+test("Clearing paged splats stops listening for restores and drops the CPU indices", () => {
+  const { paged } = createPagedSplats();
+  const renderer = paged.pager?.renderer as unknown as {
+    domElement: EventTarget;
+  };
+  const canvas = new EventTarget();
+  const remove = vi.spyOn(canvas, "removeEventListener");
+  renderer.domElement = canvas;
+  paged.update(1, new Uint32Array([30]));
+  paged.clear();
+  expect(remove).toHaveBeenCalledWith(
+    "webglcontextrestored",
+    paged.restoreIndices,
+  );
+  expect(paged.indices.length).toBe(0);
+});
+
+test("An index update that is already stale uploads nothing", async () => {
+  const { paged, gl } = createPagedSplats();
+  const initTexture = paged.pager?.renderer.initTexture as ReturnType<
+    typeof vi.fn
+  >;
+  initTexture.mockClear();
+  expect(
+    await paged.updateChunked(16384, new Uint32Array(16384), () => false),
+  ).toBe(false);
+  expect(initTexture).not.toHaveBeenCalled();
+  expect(gl.texSubImage2D).not.toHaveBeenCalled();
+});
+
+test("Fractional page budgets round down and invalid ones mean no limit", () => {
+  const { pager } = createPagerWithFetched(1.5, 3);
+  pager.beginFrame();
+  expect(pager.lodTreeUpdates).toHaveLength(1);
+
+  const { pager: unlimited } = createPagerWithFetched(Number.NaN, 3);
+  unlimited.beginFrame();
+  expect(unlimited.lodTreeUpdates).toHaveLength(3);
 });
