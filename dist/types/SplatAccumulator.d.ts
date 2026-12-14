@@ -71,7 +71,7 @@ export declare class SplatAccumulator {
     }): {
         nextBase: number;
     };
-    prepareGenerate({ renderer, timer, camera, sortRadial, renderSize, previous, generators, globalEdits, lodInstances, capacityHint, }: {
+    prepareGenerate({ renderer, timer, camera, sortRadial, renderSize, previous, generators, visible, globalEdits, lodInstances, capacityHint, }: {
         renderer: THREE.WebGLRenderer;
         timer: THREE.Timer;
         camera: THREE.Camera;
@@ -79,6 +79,8 @@ export declare class SplatAccumulator {
         renderSize: THREE.Vector2;
         previous: SplatAccumulator;
         generators: Iterable<SplatGenerator>;
+        /** Generators to treat as visible, instead of their current visibility. */
+        visible?: ReadonlySet<SplatGenerator>;
         globalEdits: Iterable<SplatEdit>;
         lodInstances?: Map<SplatMesh, {
             numSplats: number;

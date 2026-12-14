@@ -596,11 +596,10 @@ export declare class SparkRenderer extends THREE.Mesh {
         camera: THREE.Camera;
     }): Promise<void>;
     /**
-     * Waits until no LoD result is half uploaded, by this renderer or by the
-     * one driving a pager this renderer's paged meshes share. Nothing awaits
-     * between this and generation, so generation then goes ahead.
+     * The LoD results half uploaded, by this renderer or by the one driving a
+     * pager this renderer's paged meshes share.
      */
-    private waitForLodApply;
+    private pendingLodApplies;
     private updateInternal;
     private regenerateForNextSort;
     private driveSort;
