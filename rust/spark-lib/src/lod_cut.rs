@@ -10,13 +10,22 @@
 //! important expanded ones until no cut node outranks an expanded node and
 //! the budget holds. Only splits read the tree.
 //!
-//! Without a previous cut, the same loop only splits, in decreasing pixel
-//! scale order, which is the full best-first traversal. Afterwards one
-//! difference remains: a node whose own pixel scale falls below the cut's
-//! stays expanded while a child of it still ranks above, so a region right
-//! next to the camera stays refined where the full traversal would stop at
-//! its coarse parent.
+//! Without a previous cut, the same loop starts from the roots and splits in
+//! decreasing pixel scale order, like the full best-first traversal. Where
+//! the budget runs out, the most important candidate that does not fit trades
+//! the less important expanded nodes for room, or the cut keeps none of them.
+//! Buckets hold their nodes in the order they arrived, so the bucket at that
+//! boundary is put in exact order before the cut settles. The settled cut
+//! then depends on the view, budget and resident chunks only, not on earlier
+//! updates or the order chunks arrived in.
+//!
+//! It differs from the full traversal in two ways. A node whose own pixel
+//! scale falls below the cut's stays expanded while a child of it still ranks
+//! above, so a region right next to the camera stays refined where the full
+//! traversal would stop at its coarse parent. And at the boundary, the full
+//! traversal splits nodes of one bucket in the order they arrived in.
 
+use std::cmp::Ordering;
 use glam::Vec3A;
 
 use crate::lod_traverse::{bucket_index, f16_bits_to_f32, ChunkMarks, LodSplat, LodTraverseInstance, LodTraverseStats, NUM_BUCKETS};
@@ -178,15 +187,24 @@ enum Root {
 }
 
 /// Bucket queue of (slot, generation) keyed by pixel scale bucket.
+/// How many of a bucket's most important entries `BucketQueue::order_tail`
+/// orders; few in tests, so they run out of them.
+const ORDERED_TAIL: usize = if cfg!(test) { 4 } else { 1024 };
+
 struct BucketQueue {
     buckets: Vec<Vec<(u32, u32)>>,
     top: usize,
     bottom: usize,
+    /// The bucket whose most important entries are kept in exact order at
+    /// its end (see `LodCut::sort_boundary`), or `NUM_BUCKETS`.
+    sorted: usize,
+    /// Where that ordered tail starts: entries before it rank below it.
+    sorted_from: usize,
 }
 
 impl BucketQueue {
     fn new() -> Self {
-        Self { buckets: (0..NUM_BUCKETS).map(|_| Vec::new()).collect(), top: 0, bottom: NUM_BUCKETS }
+        Self { buckets: (0..NUM_BUCKETS).map(|_| Vec::new()).collect(), top: 0, bottom: NUM_BUCKETS, sorted: NUM_BUCKETS, sorted_from: 0 }
     }
 
     fn clear(&mut self) {
@@ -195,11 +213,48 @@ impl BucketQueue {
         }
         self.top = 0;
         self.bottom = NUM_BUCKETS;
+        self.sorted = NUM_BUCKETS;
     }
 
     #[inline]
     fn push(&mut self, bucket: usize, slot: u32, generation: u32) {
         self.buckets[bucket].push((slot, generation));
+        self.top = self.top.max(bucket);
+        self.bottom = self.bottom.min(bucket);
+    }
+
+    /// Orders a bucket's most important entries, by `order` from least to
+    /// most, at its end. Only a few are ever taken, so the rest stay unsorted.
+    #[inline(never)]
+    fn order_tail(&mut self, bucket: usize, order: impl Fn(&(u32, u32), &(u32, u32)) -> Ordering) {
+        let entries = &mut self.buckets[bucket];
+        let start = entries.len().saturating_sub(ORDERED_TAIL);
+        if start > 0 {
+            entries.select_nth_unstable_by(start, &order);
+        }
+        entries[start..].sort_unstable_by(&order);
+        self.sorted = bucket;
+        self.sorted_from = start;
+    }
+
+    /// Queues an entry into the ordered bucket, keeping its tail in order.
+    #[inline(never)]
+    fn insert_ordered(&mut self, bucket: usize, entry: (u32, u32), order: impl Fn(&(u32, u32), &(u32, u32)) -> Ordering) {
+        let entries = &mut self.buckets[bucket];
+        if entries.len() <= self.sorted_from {
+            // The tail ran out; the bucket is ordered again when needed.
+            self.sorted = NUM_BUCKETS;
+            self.push(bucket, entry.0, entry.1);
+            return;
+        }
+        let tail = &entries[self.sorted_from..];
+        if tail.first().is_some_and(|first| order(&entry, first).is_ge()) {
+            let position = self.sorted_from + tail.partition_point(|other| order(other, &entry).is_lt());
+            entries.insert(position, entry);
+        } else {
+            entries.insert(self.sorted_from, entry);
+            self.sorted_from += 1;
+        }
         self.top = self.top.max(bucket);
         self.bottom = self.bottom.min(bucket);
     }
@@ -211,6 +266,14 @@ impl BucketQueue {
 fn merge_bucket(pixel_scale: f32, limit: f32) -> usize {
     let bucket = bucket_index(pixel_scale);
     if pixel_scale <= limit { bucket.min(bucket_index(limit).saturating_sub(1)) } else { bucket }
+}
+
+/// The exact order of importance of two nodes: by pixel scale, ties by tree
+/// position, so it does not depend on slots or pages.
+#[inline(always)]
+fn exact_order(pixel_scale: &[f32], node: &[Node], instance: &[u16], a: u32, b: u32) -> Ordering {
+    let (a, b) = (a as usize, b as usize);
+    pixel_scale[a].total_cmp(&pixel_scale[b]).then_with(|| (instance[a], node[a].child_start).cmp(&(instance[b], node[b].child_start)))
 }
 
 /// `a.min(b)` for a NaN `b`, in one instruction: `f32::min` also checks `a`.
@@ -272,8 +335,6 @@ pub struct LodCut {
     page_offset: Vec<usize>,
     /// Candidates whose children are not resident but could fit.
     missing: Vec<u32>,
-    /// Merges made to fit the top candidate, undone if it still does not fit.
-    trade_merges: Vec<u32>,
     wanted: Vec<WantedChunk>,
     /// Per table and chunk, the update that last wanted it and its position in
     /// `wanted`, so a chunk is listed once with its highest priority.
@@ -328,7 +389,6 @@ impl LodCut {
             page_priority: Vec::new(),
             page_offset: Vec::new(),
             missing: Vec::new(),
-            trade_merges: Vec::new(),
             wanted: Vec::new(),
             wanted_index: Vec::new(),
             wanted_epoch: 0,
@@ -597,7 +657,7 @@ impl LodCut {
             let pixel_scale = view.pixel_scale(geometry_of(&splat));
             self.pixel_scale[child_slot as usize] = pixel_scale;
             if pixel_scale > limit {
-                self.expand_queue.push(bucket_index(pixel_scale), child_slot, 0);
+                self.queue_split(bucket_index(pixel_scale), child_slot);
             }
         }
         let expansion = &mut self.expansion[index];
@@ -614,7 +674,7 @@ impl LodCut {
         };
         let generation = expansion.generation;
         self.num_splats = self.num_splats + node.child_count as usize - 1;
-        self.merge_queue.push(merge_bucket(self.pixel_scale[index], limit), slot, generation);
+        self.queue_merge(merge_bucket(self.pixel_scale[index], limit), slot, generation);
     }
 
     /// Replaces an expanded node without expanded children by itself.
@@ -637,52 +697,15 @@ impl LodCut {
         let pixel_scale = self.pixel_scale[index];
         // A node merged for being below the limit must not split again.
         if pixel_scale > limit {
-            self.expand_queue.push(bucket_index(pixel_scale), slot, 0);
+            self.queue_split(bucket_index(pixel_scale), slot);
         }
         if node.parent != NONE {
             self.set_child_expanded(node.parent, node.index_in_parent, false);
             let parent = node.parent as usize;
             if self.expansion[parent].children == 0 {
-                self.merge_queue.push(merge_bucket(self.pixel_scale[parent], limit), node.parent, self.expansion[parent].generation);
+                self.queue_merge(merge_bucket(self.pixel_scale[parent], limit), node.parent, self.expansion[parent].generation);
             }
         }
-    }
-
-    /// Splits the nodes in `trade_merges` again, last merged first. A node
-    /// whose parent was merged after it got a new slot when the parent split
-    /// again; released slots keep their parent and index, which find it. A
-    /// node whose parent stayed merged (for falling below the limit) stays
-    /// merged too, since splitting it would select it with its ancestor.
-    fn undo_trade_merges(&mut self, instances: &[LodTraverseInstance], views: &[View], limit: f32) {
-        while let Some(merged) = self.trade_merges.pop() {
-            let Some(slot) = self.current_slot(merged) else {
-                continue;
-            };
-            let node = self.node[slot as usize];
-            let parent_expanded = node.parent == NONE || self.state[node.parent as usize] == EXPANDED;
-            if self.state[slot as usize] != CANDIDATE || !parent_expanded {
-                continue;
-            }
-            let instance = &instances[self.instance[slot as usize] as usize];
-            // Its children were expanded during this update, so they are resident.
-            if let Some(pages) = Self::child_pages(&node, instance) {
-                self.split(slot, pages, instances, views, limit);
-            }
-        }
-    }
-
-    /// The slot now holding a merged node, if its parent is expanded.
-    fn current_slot(&self, slot: u32) -> Option<u32> {
-        if self.state[slot as usize] != RELEASED {
-            return Some(slot);
-        }
-        let Node { parent, index_in_parent, .. } = self.node[slot as usize];
-        let parent = self.current_slot(parent)?;
-        if self.state[parent as usize] != EXPANDED {
-            return None;
-        }
-        let Expansion { run_start, run_len, .. } = self.expansion[parent as usize];
-        (run_start..run_start + run_len as u32).find(|&child| self.node[child as usize].index_in_parent == index_in_parent)
     }
 
     /// Whether an expanded node is less important than a candidate with this
@@ -733,10 +756,12 @@ impl LodCut {
 
         let views: Vec<View> = instances.iter().map(View::new).collect();
         // An update that continues an unsettled one does not trade, so it
-        // cannot oscillate and needs no fallback.
-        let allow_trade = !rebuild && !self.unsettled;
+        // cannot oscillate and needs no fallback. A rebuild trades too, so it
+        // settles on the same cut as updates do: a candidate may outrank a
+        // node split before it, as in the bucket where the budget runs out.
+        let allow_trade = !self.unsettled;
         let mut finished = self.update(instances, &views, max_splats, pixel_scale_limit, allow_trade);
-        if !finished && allow_trade {
+        if !finished && allow_trade && !rebuild {
             // The incremental loop did not settle; a rebuild only splits.
             self.reset(instances);
             finished = self.update(instances, &views, max_splats, pixel_scale_limit, false);
@@ -804,6 +829,9 @@ impl LodCut {
         if bucket == 0 || bucket_index(self.pixel_scale[merge as usize]) != bucket {
             return false;
         }
+        if self.merge_queue.sorted == bucket - 1 || self.merge_queue.sorted == bucket {
+            self.merge_queue.sorted = NUM_BUCKETS;
+        }
         let (lower, upper) = self.merge_queue.buckets.split_at_mut(bucket);
         let below = &mut lower[bucket - 1];
         let moved = below.len();
@@ -822,11 +850,67 @@ impl LodCut {
         true
     }
 
+    /// Queues a candidate during an update, in order if its bucket is ordered.
+    #[inline]
+    fn queue_split(&mut self, bucket: usize, slot: u32) {
+        if bucket == self.expand_queue.sorted {
+            let (pixel_scale, node, instance) = (&self.pixel_scale, &self.node, &self.instance);
+            self.expand_queue.insert_ordered(bucket, (slot, 0), |a, b| exact_order(pixel_scale, node, instance, a.0, b.0));
+        } else {
+            self.expand_queue.push(bucket, slot, 0);
+        }
+    }
+
+    /// Queues a mergeable node during an update, in order if its bucket is ordered.
+    #[inline]
+    fn queue_merge(&mut self, bucket: usize, slot: u32, generation: u32) {
+        if bucket == self.merge_queue.sorted {
+            let (pixel_scale, node, instance) = (&self.pixel_scale, &self.node, &self.instance);
+            self.merge_queue.insert_ordered(bucket, (slot, generation), |a, b| exact_order(pixel_scale, node, instance, b.0, a.0));
+        } else {
+            self.merge_queue.push(bucket, slot, generation);
+        }
+    }
+
+    /// Orders the top split bucket exactly, and the bottom merge bucket too
+    /// when it is the same bucket, so the candidate tried next is the most
+    /// important and the node it would trade the least important. Buckets
+    /// otherwise keep the order nodes arrived in, and the cut would settle on
+    /// nodes that depend on it, such as the order chunks were downloaded in.
+    /// They stay ordered for the rest of the update, until their ordered
+    /// tails run out: decisions before settling need not be exact, as long
+    /// as the last ones are. True if the next candidate or node to trade
+    /// changed.
+    #[inline(never)]
+    fn sort_boundary(&mut self) -> bool {
+        let top = self.expand_queue.top;
+        let ordered = |queue: &BucketQueue| queue.sorted == top && queue.buckets[top].len() > queue.sorted_from;
+        let order_splits = !ordered(&self.expand_queue);
+        let order_merges = self.merge_queue.bottom == top && !ordered(&self.merge_queue);
+        if !order_splits && !order_merges {
+            return false;
+        }
+        let (pixel_scale, node, instance) = (&self.pixel_scale, &self.node, &self.instance);
+        let mut changed = false;
+        if order_splits {
+            let last = self.expand_queue.buckets[top].last().copied();
+            self.expand_queue.order_tail(top, |a, b| exact_order(pixel_scale, node, instance, a.0, b.0));
+            changed |= self.expand_queue.buckets[top].last().copied() != last;
+        }
+        if order_merges {
+            let last = self.merge_queue.buckets[top].last().copied();
+            self.merge_queue.order_tail(top, |a, b| exact_order(pixel_scale, node, instance, b.0, a.0));
+            changed |= self.merge_queue.buckets[top].last().copied() != last;
+        }
+        changed
+    }
+
     /// Queues the mergeable nodes the window left out. False if there were none.
     fn open_merges(&mut self, limit: f32) -> bool {
         if self.skipped_merges == 0 {
             return false;
         }
+        self.merge_queue.sorted = NUM_BUCKETS;
         for slot in 0..self.state.len() {
             if self.state[slot] == EXPANDED && self.expansion[slot].children == 0 {
                 let pixel_scale = self.pixel_scale[slot];
@@ -846,6 +930,7 @@ impl LodCut {
         if self.skipped_splits == 0 {
             return false;
         }
+        self.expand_queue.sorted = NUM_BUCKETS;
         for slot in 0..self.state.len() {
             let pixel_scale = self.pixel_scale[slot];
             if self.state[slot] == CANDIDATE && pixel_scale > limit {
@@ -864,7 +949,6 @@ impl LodCut {
         self.expand_queue.clear();
         self.merge_queue.clear();
         self.missing.clear();
-        self.trade_merges.clear();
         self.sweep(views, limit, !allow_trade);
 
         let max_steps = 4 * max_splats + 4 * self.state.len() + 1024;
@@ -875,7 +959,7 @@ impl LodCut {
         for _ in 0..max_steps {
             if let Some((parent, generation)) = set_aside {
                 if self.peek_split().is_none_or(|slot| self.node[slot as usize].parent != parent) {
-                    self.merge_queue.push(merge_bucket(self.pixel_scale[parent as usize], limit), parent, generation);
+                    self.queue_merge(merge_bucket(self.pixel_scale[parent as usize], limit), parent, generation);
                     set_aside = None;
                 }
             }
@@ -923,7 +1007,6 @@ impl LodCut {
             if self.num_splats - 1 + node.child_count as usize <= max_splats {
                 self.expand_queue.buckets[self.expand_queue.top].pop();
                 self.split(slot, pages, instances, views, limit);
-                self.trade_merges.clear();
                 continue;
             }
             // Trade a less important expanded node for this candidate.
@@ -934,7 +1017,6 @@ impl LodCut {
                     if merge == node.parent {
                         set_aside.get_or_insert((merge, self.expansion[merge as usize].generation));
                     } else {
-                        self.trade_merges.push(merge);
                         self.merge(merge, limit);
                         // A node merged from the candidate's bucket now sits on
                         // top of it: keep the candidate first, or the node would
@@ -948,9 +1030,11 @@ impl LodCut {
                 }
                 None if allow_trade && split_bucket > self.merge_ceiling && self.open_merges(limit) => {}
                 _ if self.separate_limit_bucket(merge, limit) => {}
+                _ if self.sort_boundary() => {}
                 _ => {
-                    // The merges made room for nothing, so they would only lose detail.
-                    self.undo_trade_merges(instances, views, limit);
+                    // The most important candidate does not fit, and nothing
+                    // less important is left to trade: the cut keeps every
+                    // node above it and none below, whatever order it took.
                     self.last_split_bucket = split_bucket;
                     self.last_merge_bucket = merge.map_or(NUM_BUCKETS, |merge| bucket_index(self.pixel_scale[merge as usize]));
                     return true;
@@ -1334,7 +1418,9 @@ mod tests {
                 assert_valid_cut(&tree, &pages, output);
                 let expected = full(std::slice::from_ref(&view), budget, 1.0e-4);
                 let similarity = similarity(output, &expected[0]);
-                assert!(similarity > 0.99, "wide {wide} budget {budget}: similarity {similarity}");
+                // They differ in the bucket where the budget runs out, which
+                // the cut orders exactly: much of a small budget's cut.
+                assert!(similarity > 0.97, "wide {wide} budget {budget}: similarity {similarity}");
             }
         }
     }
@@ -1362,11 +1448,22 @@ mod tests {
                 let expected = full(std::slice::from_ref(&view), budget, 2.0e-4);
                 assert!(output.len() >= expected[0].len() * 95 / 100, "step {step}: {} vs {}", output.len(), expected[0].len());
                 let similarity = similarity(&output, &expected[0]);
+                // Whatever the path, the cut settles where a fresh one does.
+                let mut fresh = LodCut::new();
+                fresh.traverse(std::slice::from_ref(&view), budget, 2.0e-4);
+                let sorted = |output: &[u32]| {
+                    let mut output = output.to_vec();
+                    output.sort_unstable();
+                    output
+                };
+                assert!(sorted(&output) == sorted(&fresh.outputs[0]), "wide {wide} step {step}: differs from a fresh cut");
                 // No unsplit node may outrank what the full traversal left
                 // unsplit by more than the bucket width.
                 let worst_unsplit = |out: &[u32]| out.iter().map(|&index| tree.splats[index as usize]).filter(|splat| splat.child_count > 0).map(|splat| view.pixel_scale(&splat)).fold(0.0f32, f32::max);
                 assert!(worst_unsplit(&output) <= worst_unsplit(&expected[0]) * 1.05, "wide {wide} step {step}: left a more important node unsplit");
-                assert!(similarity > 0.97, "wide {wide} step {step}: similarity {similarity}");
+                // The full traversal splits each bucket in the order nodes
+                // arrived in; the cut orders the one where the budget runs out.
+                assert!(similarity > 0.96, "wide {wide} step {step}: similarity {similarity}");
             }
             assert_eq!(cut.rebuilds, 1, "only the first update should build from the roots");
         }
@@ -1532,10 +1629,7 @@ mod tests {
         };
 
         let mut cut = LodCut::new();
-        cut.traverse(std::slice::from_ref(&view), budget, 1.0e-3);
-        assert_eq!(sorted(&cut.outputs[0]), [3, 4, 5, 6], "the first update splits in pixel scale order until node 3 does not fit");
-
-        for _ in 0..2 {
+        for _ in 0..3 {
             cut.traverse(std::slice::from_ref(&view), budget, 1.0e-3);
             assert_within_budget(&cut.outputs, budget);
             assert_valid_cut(&tree, &pages, &cut.outputs[0]);
@@ -1562,9 +1656,11 @@ mod tests {
     }
 
     #[test]
-    fn keeps_detail_when_a_trade_cannot_fit() {
+    fn keeps_nothing_below_a_candidate_that_cannot_fit() {
         // As in the trade test, but merging node 2 frees one splat where
-        // node 3 needs three, so trading would only lose detail.
+        // node 3 needs three. Node 2 ranks below node 3, so it stays merged:
+        // keeping it would depend on whether it was split before node 3
+        // became a candidate.
         let tree = trade_tree();
         let pages = identity_pages(&tree);
         let view = instance(&tree, &pages, Vec3A::ZERO, Vec3A::Z);
@@ -1574,7 +1670,7 @@ mod tests {
             assert_valid_cut(&tree, &pages, &cut.outputs[0]);
             let mut output = cut.outputs[0].clone();
             output.sort_unstable();
-            assert_eq!(output, [3, 4, 5, 6]);
+            assert_eq!(output, [2, 3, 4]);
         }
         assert_eq!(cut.rebuilds, 1);
     }
@@ -1584,8 +1680,8 @@ mod tests {
         // Instance A refines node 3 inside node 1, which is behind the camera
         // and ranks below 3. Then the limit rises between them and instance
         // B's root, which never fits, outranks node 3: trading merges 3,
-        // which lets 1 merge for being below the limit. Undoing the trade
-        // must not split 3 again under the merged 1.
+        // which lets 1 merge for being below the limit. The failed trade
+        // leaves both merged; 3 must not split again under the merged 1.
         let tree = trade_tree();
         let pages = identity_pages(&tree);
         let leaf = |x: f32| LodSplat::new(Vec3A::new(x, 0.0, 5.0), 0.1, 0, 0);
@@ -1660,6 +1756,51 @@ mod tests {
         let mut output = cut.outputs[0].clone();
         output.sort();
         assert_eq!(output, vec![2, chunk1, chunk1 + 1, chunk1 + 2], "A's children replace B's");
+    }
+
+    #[test]
+    fn settles_on_the_same_cut_whatever_order_chunks_arrive_in() {
+        for wide in [false, true] {
+            let tree = build_tree(400_000, 23, wide);
+            let chunks = tree.splats.len().div_ceil(1 << PAGE_SHIFT) as u32;
+            let (origin, forward) = (Vec3A::new(3.0, -2.0, 5.0), Vec3A::new(-0.4, 0.2, -0.9));
+            let (budget, limit) = (60_000, 2.0e-4);
+            let mut random = Random(5);
+            let mut settled: Vec<Vec<u32>> = Vec::new();
+            for _ in 0..6 {
+                // The root's chunk first, then the others in a random order,
+                // one per update, as a stationary camera streams them in.
+                let mut order: Vec<u32> = (1..chunks).collect();
+                for index in (1..order.len()).rev() {
+                    order.swap(index, (random.next() * (index + 1) as f32) as usize % (index + 1));
+                }
+                let mut pages = vec![NONE; chunks as usize];
+                pages[0] = 0;
+                let mut cut = LodCut::new();
+                for step in 0..order.len() + 3 {
+                    cut.traverse(std::slice::from_ref(&instance(&tree, &pages, origin, forward)), budget, limit);
+                    if let Some(&chunk) = order.get(step) {
+                        pages[chunk as usize] = chunk;
+                    }
+                }
+                assert_valid_cut(&tree, &pages, &cut.outputs[0]);
+                let mut output = cut.outputs[0].clone();
+                output.sort_unstable();
+                settled.push(output);
+            }
+            let fresh = {
+                let mut cut = LodCut::new();
+                let pages = identity_pages(&tree);
+                cut.traverse(std::slice::from_ref(&instance(&tree, &pages, origin, forward)), budget, limit);
+                let mut output = cut.outputs[0].clone();
+                output.sort_unstable();
+                output
+            };
+            for (index, output) in settled.iter().enumerate() {
+                let differing = output.iter().filter(|index| fresh.binary_search(index).is_err()).count();
+                assert!(differing == 0 && output.len() == fresh.len(), "wide {wide} order {index}: {differing} of {} splats differ from a fresh cut of {}", output.len(), fresh.len());
+            }
+        }
     }
 
     #[test]
