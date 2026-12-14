@@ -352,7 +352,7 @@ pub fn traverse_lod_trees(
     view_to_objects: &[f32], lod_scales: &[f32],
     behind_foveates: &[f32], cone_foveates: &[f32],
     cone_fov0s: &[f32], cone_fovs: &[f32],
-    incremental: bool,
+    incremental: bool, max_pages: u32,
 ) -> anyhow::Result<Object, JsValue> {
     let max_splats = max_splats as usize;
     let num_instances = lod_ids.len();
@@ -408,6 +408,7 @@ pub fn traverse_lod_trees(
         }).collect();
 
         let (stats, outputs, touched) = if incremental {
+            cut.max_pages = max_pages as usize;
             let stats = cut.traverse(&instances, max_splats, pixel_scale_limit);
             (stats, &cut.outputs, &cut.touched)
         } else {

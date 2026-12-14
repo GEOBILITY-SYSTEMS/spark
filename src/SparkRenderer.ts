@@ -1142,6 +1142,34 @@ export class SparkRenderer extends THREE.Mesh {
   //   this.prefetchMeshesCacheScene = undefined;
   // }
 
+  /**
+   * Waits until no LoD result is half uploaded, by this renderer or by the
+   * one driving a pager this renderer's paged meshes share. Nothing awaits
+   * between this and generation, so generation then goes ahead.
+   */
+  private async waitForLodApply(scene: THREE.Scene) {
+    while (!this.closing) {
+      const pending = new Set<Promise<void>>();
+      if (this.lodApplying && this.lodApply) {
+        pending.add(this.lodApply);
+      }
+      const visit = (object: THREE.Object3D) => {
+        const pager = object instanceof SplatMesh ? object.paged?.pager : null;
+        if (pager?.applying && pager.applied) {
+          pending.add(pager.applied);
+        }
+      };
+      scene.traverse(visit);
+      for (const generator of this.registeredSplatGenerators) {
+        visit(generator);
+      }
+      if (pending.size === 0) {
+        return;
+      }
+      await Promise.all([...pending].map((promise) => promise.catch(() => {})));
+    }
+  }
+
   private async updateInternal({
     scene,
     camera,
@@ -1152,10 +1180,10 @@ export class SparkRenderer extends THREE.Mesh {
     autoUpdate: boolean;
   }) {
     if (this.closing) return;
-    if (!autoUpdate && this.lodApplying) {
+    if (!autoUpdate) {
       // An explicit update must generate the requested view, so it waits for
-      // the LoD selection being uploaded instead of skipping generation.
-      await this.lodApply?.catch(() => {});
+      // LoD results being uploaded instead of skipping generation.
+      await this.waitForLodApply(scene);
       if (this.closing) return;
     }
     const renderer = this.renderer;
@@ -1540,6 +1568,10 @@ export class SparkRenderer extends THREE.Mesh {
 
     if (!this.lodRaycast) {
       this.raycastStale = false;
+      // Picking falls back to the rendered selection, which stays current.
+      for (const { mesh } of this.lodMeshes) {
+        mesh.raycastIndices = undefined;
+      }
     }
 
     if (this.lastLod) {
@@ -1944,6 +1976,7 @@ export class SparkRenderer extends THREE.Mesh {
       lodTreeUpdates,
       raycastSplats: raycast ? this.lodRaycast : undefined,
       incremental: this.lodIncremental,
+      maxPages: this.pager?.maxPages ?? 0,
     });
     this.lastTraverseTime = performance.now() - traverseStart;
 
@@ -1967,17 +2000,24 @@ export class SparkRenderer extends THREE.Mesh {
 
     const pager = this.pager;
     this.lodApplying = true;
-    if (pager) pager.applying = true;
+    if (pager) {
+      pager.applying = true;
+      pager.replacing = replaced ?? new Set();
+    }
     this.lodApply = (async () => {
       try {
         await pager?.processUploadsChunked();
         await this.updateLodIndices(uuidToMesh, keyIndices);
       } finally {
         this.lodApplying = false;
-        if (pager) pager.applying = false;
+        if (pager) {
+          pager.applying = false;
+          pager.replacing = new Set();
+        }
         this.setDirty();
       }
     })();
+    if (pager) pager.applied = this.lodApply;
     await this.lodApply;
     if (this.closing) return;
     for (const [uuid, countIndices] of Object.entries(raycastIndices ?? {})) {
@@ -2087,6 +2127,13 @@ export class SparkRenderer extends THREE.Mesh {
     for (const [uuid, countIndices] of Object.entries(keyIndices)) {
       const { lodId, numSplats, indices } = countIndices;
       const mesh = uuidToMesh.get(uuid) as SplatMesh;
+      const disposed = mesh.paged
+        ? mesh.paged.abortController.signal.aborted
+        : !mesh.packedSplats && !mesh.extSplats;
+      if (disposed) {
+        // Disposed while the traversal ran: allocate and publish nothing.
+        continue;
+      }
 
       if (mesh.paged) {
         const paged = mesh.paged;

@@ -722,6 +722,7 @@ function traverseLodTrees({
   raycastSplats,
   raycastOnly = false,
   incremental = true,
+  maxPages = 0,
 }: {
   maxSplats: number;
   pixelScaleLimit: number;
@@ -746,6 +747,8 @@ function traverseLodTrees({
   /** Refresh only the raycast cut, leaving the rendered one as it is. */
   raycastOnly?: boolean;
   incremental?: boolean;
+  /** Pages the pager holds, or 0 if unknown; see LodCut::max_pages. */
+  maxPages?: number;
 }) {
   if (lodTreeUpdates && lodTreeUpdates.length > 0) {
     updateLodTrees({ ranges: lodTreeUpdates });
@@ -801,7 +804,7 @@ function traverseLodTrees({
     const result = (
       traverseMode === "dynamic"
         ? dynamic_traverse_lod_trees(...args)
-        : traverse_lod_trees(...args, incremental)
+        : traverse_lod_trees(...args, incremental, maxPages)
     ) as {
       instanceIndices: {
         lodId: number;
@@ -879,8 +882,10 @@ function getTransferable(ctx: unknown): Transferable[] {
       if (obj instanceof ArrayBuffer) {
         buffers.push(obj);
       } else if (ArrayBuffer.isView(obj)) {
-        // Handles TypedArrays and DataView
-        buffers.push(obj.buffer as ArrayBuffer);
+        // Handles TypedArrays and DataView. Views can share a buffer, and
+        // postMessage throws on a buffer listed twice. (A copy of the helper
+        // in utils.ts, which would pull Three.js into the worker.)
+        traverse(obj.buffer);
       } else if (Array.isArray(obj)) {
         obj.forEach(traverse);
       } else {

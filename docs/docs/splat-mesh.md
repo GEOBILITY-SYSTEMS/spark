@@ -116,7 +116,7 @@ Constructor callbacks include `constructSplats` (procedural creation), `onProgre
 | **coneFov0** | `number` full-width angle in degrees for full-detail foveation along view direction. (default: `undefined`) |
 | **coneFov** | `number` full-width angle in degrees for reduced-detail foveation region (paired with `coneFoveate`). (default: `undefined`) |
 | **coneFoveate** | `number` foveation scale at the edge of `coneFov`. (default: `undefined`) |
-| **paged** | `boolean | PagedSplats | SplatPager`; set `true` to enable paged streaming from `.rad`, or provide an existing pager/paged source object. (default: `undefined`) |
+| **paged** | `boolean | PagedSplats | SplatPager`; set `true` to enable paged streaming from `.rad`, or provide an existing pager/paged source object. The current selection's paged indices are in `PagedSplats.indices` (first `numSplats` entries); the GPU texture in `dynoIndices` has no CPU data. (default: `undefined`) |
 
 ## Instance properties
 

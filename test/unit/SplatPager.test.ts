@@ -342,3 +342,21 @@ test("A chunked index upload starts over when the context is restored meanwhile"
   expect(initTexture).toHaveBeenCalledWith(paged.dynoIndices.value);
   expect(paged.indices).toBe(indices);
 });
+
+test("Disposed paged splats ignore index updates that arrive late", async () => {
+  const { paged, gl } = createPagedSplats();
+  const renderer = paged.pager?.renderer as unknown as {
+    domElement: EventTarget;
+  };
+  const canvas = new EventTarget();
+  const listen = vi.spyOn(canvas, "addEventListener");
+  renderer.domElement = canvas;
+  paged.dispose();
+
+  expect(await paged.updateChunked(1, new Uint32Array([30]))).toBe(false);
+  paged.update(1, new Uint32Array([30]));
+  expect(paged.numSplats).toBe(0);
+  expect(paged.indicesTextures).toHaveLength(0);
+  expect(gl.texSubImage2D).not.toHaveBeenCalled();
+  expect(listen).not.toHaveBeenCalled();
+});

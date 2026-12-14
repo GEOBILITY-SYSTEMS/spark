@@ -64,8 +64,16 @@ export class PagedSplats implements SplatSource {
   radMetaPromise?: Promise<{ meta: RadMeta; chunksStart: number }>;
 
   dynoNumSplats: dyno.DynoInt<"numSplats">;
+  /**
+   * GPU texture of the current LoD selection. It is uploaded without CPU
+   * data, so its `image.data` is `null`: read `indices` instead.
+   */
   dynoIndices: dyno.DynoUsampler2D<"indices", THREE.DataTexture>;
-  /** Paged splat indices of the current LoD selection, for CPU-side readers. */
+  /**
+   * Paged splat indices of the current LoD selection, for CPU-side readers.
+   * The first `numSplats` entries are valid. Replaces reading
+   * `dynoIndices.value.image.data`, which is `null` now.
+   */
   indices: Uint32Array = new Uint32Array(0);
   // The generate pass reads the indices texture every frame while the camera
   // moves, so updates go to the other texture of the pair instead of stalling
@@ -361,6 +369,9 @@ export class PagedSplats implements SplatSource {
 
   update(numSplats: number, indices: Uint32Array) {
     this.updateId += 1;
+    if (this.abortController.signal.aborted) {
+      return;
+    }
     const usedRows = Math.ceil(numSplats / 16384);
     const padded = padIndices(indices, usedRows);
     const { renderer, texture } = this.backIndicesTexture(usedRows);
@@ -382,7 +393,7 @@ export class PagedSplats implements SplatSource {
     isCurrent: () => boolean = () => true,
   ) {
     const updateId = ++this.updateId;
-    if (!isCurrent()) {
+    if (!isCurrent() || this.abortController.signal.aborted) {
       return false;
     }
     const usedRows = Math.ceil(numSplats / 16384);
@@ -390,6 +401,7 @@ export class PagedSplats implements SplatSource {
     const { renderer, texture } = this.backIndicesTexture(usedRows);
     const isValid = () =>
       this.updateId === updateId &&
+      !this.abortController.signal.aborted &&
       this.indicesTextures.includes(texture) &&
       isCurrent();
     const uploaded = await uploadU32DataTextureRowsChunked(
@@ -666,6 +678,13 @@ export class SplatPager {
    * or they would read refilled pages through the old indices.
    */
   applying = false;
+  /** Settles once the LoD result being applied is in. */
+  applied?: Promise<void>;
+  /**
+   * While applying, the pages being refilled: CPU readers of the previous
+   * selection must skip them, as their data may already be the new chunk's.
+   */
+  replacing = new Set<number>();
   private framePages = 0;
   private disposed = false;
 

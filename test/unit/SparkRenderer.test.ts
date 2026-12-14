@@ -3,6 +3,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import { SparkRenderer } from "../../src/SparkRenderer";
 import { SplatAccumulator } from "../../src/SplatAccumulator";
 import { SplatMesh } from "../../src/SplatMesh";
+import type { PagedSplats } from "../../src/SplatPager";
 import { SplatWorker } from "../../src/SplatWorker";
 
 const renderers: SparkRenderer[] = [];
@@ -212,4 +213,34 @@ test("sort buffers follow the generated splats, not the accumulator's reserve", 
   expect(sizes?.ordering).toBeGreaterThanOrEqual(1_400_000);
   expect(sizes?.ordering).toBeLessThanOrEqual(1_400_000 * 1.25 + 16384);
   expect(sizes?.readback).toBe(sizes?.ordering);
+});
+
+test("an explicit update waits for a LoD result applied by the renderer driving a shared pager", async () => {
+  const renderer = createRenderer();
+  let finish = () => {};
+  const pager = {
+    applying: true,
+    applied: new Promise<void>((resolve) => {
+      finish = () => {
+        pager.applying = false;
+        resolve();
+      };
+    }),
+  };
+  const mesh = new SplatMesh();
+  mesh.paged = { pager } as unknown as PagedSplats;
+  const scene = new THREE.Scene();
+  scene.add(mesh);
+  const internal = renderer as unknown as {
+    waitForLodApply(scene: THREE.Scene): Promise<void>;
+  };
+  let done = false;
+  const wait = internal.waitForLodApply(scene).then(() => {
+    done = true;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(done).toBe(false);
+  finish();
+  await wait;
+  expect(done).toBe(true);
 });
