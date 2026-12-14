@@ -205,6 +205,14 @@ impl BucketQueue {
     }
 }
 
+/// The merge queue bucket of an expanded node: one below the limit's own for
+/// a node at or below the limit there (see `LodCut::separate_limit_bucket`).
+#[inline(always)]
+fn merge_bucket(pixel_scale: f32, limit: f32) -> usize {
+    let bucket = bucket_index(pixel_scale);
+    if pixel_scale <= limit { bucket.min(bucket_index(limit).saturating_sub(1)) } else { bucket }
+}
+
 /// `a.min(b)` for a NaN `b`, in one instruction: `f32::min` also checks `a`.
 #[inline(always)]
 fn fast_min(a: f32, b: f32) -> f32 {
@@ -606,7 +614,7 @@ impl LodCut {
         };
         let generation = expansion.generation;
         self.num_splats = self.num_splats + node.child_count as usize - 1;
-        self.merge_queue.push(bucket_index(self.pixel_scale[index]), slot, generation);
+        self.merge_queue.push(merge_bucket(self.pixel_scale[index], limit), slot, generation);
     }
 
     /// Replaces an expanded node without expanded children by itself.
@@ -635,7 +643,7 @@ impl LodCut {
             self.set_child_expanded(node.parent, node.index_in_parent, false);
             let parent = node.parent as usize;
             if self.expansion[parent].children == 0 {
-                self.merge_queue.push(bucket_index(self.pixel_scale[parent]), node.parent, self.expansion[parent].generation);
+                self.merge_queue.push(merge_bucket(self.pixel_scale[parent], limit), node.parent, self.expansion[parent].generation);
             }
         }
     }
@@ -736,6 +744,13 @@ impl LodCut {
         // If it stops early too, the next update continues from its cut.
         self.unsettled = !finished;
         let mut stats = self.collect(instances);
+        if !self.rank_by_path && self.touched.len() * 4 >= self.max_pages * 3 {
+            // The previous cut wanted few pages, as when a layer was hidden,
+            // and this one wants most: ranked without their paths, eviction
+            // could drop pages the cut is about to need. Rank them again.
+            self.table_of_instance = self.chunk_marks.begin(instances);
+            stats = self.collect(instances);
+        }
         stats.finished = finished;
         stats
     }
@@ -777,16 +792,47 @@ impl LodCut {
         self.skipped_merges = skipped_merges;
     }
 
+    /// Moves the nodes at or below the limit out of the limit's own bucket,
+    /// one bucket lower, when the least important mergeable node is above the
+    /// limit there: it hides them, and the cut would settle with detail that
+    /// is no longer wanted. True if it moved any. The sweep queues by bucket
+    /// alone, keeping its loop lean; later pushes go through `merge_bucket`.
+    #[inline(never)]
+    fn separate_limit_bucket(&mut self, merge: Option<u32>, limit: f32) -> bool {
+        let bucket = bucket_index(limit);
+        let Some(merge) = merge else { return false };
+        if bucket == 0 || bucket_index(self.pixel_scale[merge as usize]) != bucket {
+            return false;
+        }
+        let (lower, upper) = self.merge_queue.buckets.split_at_mut(bucket);
+        let below = &mut lower[bucket - 1];
+        let moved = below.len();
+        let pixel_scale = &self.pixel_scale;
+        upper[0].retain(|&entry| {
+            let above = pixel_scale[entry.0 as usize] > limit;
+            if !above {
+                below.push(entry);
+            }
+            above
+        });
+        if below.len() == moved {
+            return false;
+        }
+        self.merge_queue.bottom = self.merge_queue.bottom.min(bucket - 1);
+        true
+    }
+
     /// Queues the mergeable nodes the window left out. False if there were none.
-    fn open_merges(&mut self) -> bool {
+    fn open_merges(&mut self, limit: f32) -> bool {
         if self.skipped_merges == 0 {
             return false;
         }
         for slot in 0..self.state.len() {
             if self.state[slot] == EXPANDED && self.expansion[slot].children == 0 {
-                let bucket = bucket_index(self.pixel_scale[slot]);
-                if bucket >= self.merge_ceiling {
-                    self.merge_queue.push(bucket, slot as u32, self.expansion[slot].generation);
+                let pixel_scale = self.pixel_scale[slot];
+                // The sweep queued those at or below the limit already.
+                if bucket_index(pixel_scale) >= self.merge_ceiling && pixel_scale > limit {
+                    self.merge_queue.push(bucket_index(pixel_scale), slot as u32, self.expansion[slot].generation);
                 }
             }
         }
@@ -829,12 +875,12 @@ impl LodCut {
         for _ in 0..max_steps {
             if let Some((parent, generation)) = set_aside {
                 if self.peek_split().is_none_or(|slot| self.node[slot as usize].parent != parent) {
-                    self.merge_queue.push(bucket_index(self.pixel_scale[parent as usize]), parent, generation);
+                    self.merge_queue.push(merge_bucket(self.pixel_scale[parent as usize], limit), parent, generation);
                     set_aside = None;
                 }
             }
             // Queued nodes past a window edge may be outranked by skipped ones.
-            if self.peek_merge().is_some_and(|slot| bucket_index(self.pixel_scale[slot as usize]) >= self.merge_ceiling) && self.open_merges() {
+            if self.peek_merge().is_some_and(|slot| bucket_index(self.pixel_scale[slot as usize]) >= self.merge_ceiling) && self.open_merges(limit) {
                 continue;
             }
             if self.peek_split().is_some_and(|slot| bucket_index(self.pixel_scale[slot as usize]) < self.split_floor) && self.open_splits(limit) {
@@ -847,12 +893,12 @@ impl LodCut {
                     self.merge(merge, limit);
                     continue;
                 }
-            } else if self.num_splats > max_splats && self.open_merges() {
+            } else if self.num_splats > max_splats && self.open_merges(limit) {
                 continue;
             }
             let Some(slot) = self.peek_split() else {
                 // Skipped candidates may outrank expanded nodes after a big move.
-                if self.open_splits(limit) {
+                if self.open_splits(limit) || self.separate_limit_bucket(merge, limit) {
                     continue;
                 }
                 self.last_split_bucket = 0;
@@ -900,7 +946,8 @@ impl LodCut {
                         }
                     }
                 }
-                None if allow_trade && split_bucket > self.merge_ceiling && self.open_merges() => {}
+                None if allow_trade && split_bucket > self.merge_ceiling && self.open_merges(limit) => {}
+                _ if self.separate_limit_bucket(merge, limit) => {}
                 _ => {
                     // The merges made room for nothing, so they would only lose detail.
                     self.undo_trade_merges(instances, views, limit);
@@ -1616,6 +1663,33 @@ mod tests {
     }
 
     #[test]
+    fn merges_a_node_below_the_limit_that_shares_its_bucket_with_one_above() {
+        // A and B are in one bucket, B queued after A, and the limit falls
+        // between them once it rises: A must merge although B stays.
+        let leaf = LodSplat::new(Vec3A::new(0.0, 0.0, 10.0), 0.1, 0, 0);
+        let mut splats = vec![leaf; 7];
+        splats[0] = LodSplat::new(Vec3A::new(0.0, 0.0, 10.0), 100.0, 1, 2);
+        splats[1] = LodSplat::new(Vec3A::new(0.0, 0.0, 10.0), 1.0, 3, 2);
+        splats[2] = LodSplat::new(Vec3A::new(0.0, 0.0, 10.0), 1.01, 5, 2);
+        let tree = tree_from_splats(splats);
+        let pages = [0];
+        let view = instance(&tree, &pages, Vec3A::ZERO, Vec3A::Z);
+        let (a, b) = (view.pixel_scale(&tree.splats[1]), view.pixel_scale(&tree.splats[2]));
+        let limit = 0.5 * (a + b);
+        assert!(a < limit && limit < b);
+        assert_eq!(bucket_index(a), bucket_index(b), "the test needs one bucket");
+        let mut cut = LodCut::new();
+        cut.traverse(std::slice::from_ref(&view), 100, a * 0.5);
+        assert_eq!(cut.outputs[0].len(), 4, "both A and B start expanded");
+        let stats = cut.traverse(std::slice::from_ref(&view), 100, limit);
+        assert!(stats.finished);
+        assert_valid_cut(&tree, &pages, &cut.outputs[0]);
+        let mut output = cut.outputs[0].clone();
+        output.sort();
+        assert_eq!(output, vec![1, 5, 6], "A merges, B stays expanded");
+    }
+
+    #[test]
     fn keeps_the_cut_of_a_tree_with_its_own_pages_when_another_storage_changes() {
         let tree = build_tree(300_000, 41, false);
         let pages = identity_pages(&tree);
@@ -1691,6 +1765,32 @@ mod tests {
             cut.traverse(std::slice::from_ref(&view), 100, 1.0e-3);
             assert!(position(&cut, 1) < position(&cut, 3), "chunk 3 outranks chunk 1, which leads to it: {:?}", cut.touched);
         }
+    }
+
+    #[test]
+    fn ranks_by_path_when_a_hidden_layer_returns_to_its_resident_pages() {
+        // The layout of the test above, in a pager of four pages. While
+        // hidden, the layer wants no pages but keeps them.
+        let leaf = LodSplat::new(Vec3A::new(0.0, 0.0, -100.0), 0.1, 0, 0);
+        let mut splats = vec![leaf; 4 << PAGE_SHIFT];
+        let (chunk1, chunk2, chunk3) = (1 << PAGE_SHIFT, 2 << PAGE_SHIFT, 3 << PAGE_SHIFT);
+        splats[0] = LodSplat::new(Vec3A::new(0.0, 0.0, 50.0), 1000.0, 1, 2);
+        splats[1] = LodSplat::new(Vec3A::new(0.0, 0.0, 10.0), 10.0, chunk2, 2);
+        splats[2] = LodSplat::new(Vec3A::new(0.0, 0.0, 100.0), 1.0, chunk1, 2);
+        splats[chunk1 as usize] = LodSplat::new(Vec3A::new(0.0, 0.0, 2.0), 10.0, chunk2 + 2, 2);
+        splats[chunk2 as usize + 2] = LodSplat::new(Vec3A::new(0.0, 0.0, 2.0), 10.0, chunk3, 2);
+        let tree = tree_from_splats(splats);
+        let position = |cut: &LodCut, chunk: u32| cut.touched.iter().position(|&entry| entry == (7, chunk)).unwrap();
+        let pages = [0, 1, 2, 3];
+        let view = instance(&tree, &pages, Vec3A::ZERO, Vec3A::Z);
+        let mut cut = LodCut::new();
+        cut.max_pages = 4;
+        cut.traverse(std::slice::from_ref(&view), 100, 1.0e-3);
+        assert!(position(&cut, 1) < position(&cut, 3), "a new cut wanting most pages ranks by path: {:?}", cut.touched);
+        cut.traverse(&[], 100, 1.0e-3);
+        assert!(cut.touched.is_empty());
+        cut.traverse(std::slice::from_ref(&view), 100, 1.0e-3);
+        assert!(position(&cut, 1) < position(&cut, 3), "chunk 3 outranks chunk 1 after showing the layer again: {:?}", cut.touched);
     }
 
     #[test]

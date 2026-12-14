@@ -1143,31 +1143,25 @@ export class SparkRenderer extends THREE.Mesh {
   // }
 
   /**
-   * Waits until no LoD result is half uploaded, by this renderer or by the
-   * one driving a pager this renderer's paged meshes share. Nothing awaits
-   * between this and generation, so generation then goes ahead.
+   * The LoD results half uploaded, by this renderer or by the one driving a
+   * pager this renderer's paged meshes share.
    */
-  private async waitForLodApply(scene: THREE.Scene) {
-    while (!this.closing) {
-      const pending = new Set<Promise<void>>();
-      if (this.lodApplying && this.lodApply) {
-        pending.add(this.lodApply);
-      }
-      const visit = (object: THREE.Object3D) => {
-        const pager = object instanceof SplatMesh ? object.paged?.pager : null;
-        if (pager?.applying && pager.applied) {
-          pending.add(pager.applied);
-        }
-      };
-      scene.traverse(visit);
-      for (const generator of this.registeredSplatGenerators) {
-        visit(generator);
-      }
-      if (pending.size === 0) {
-        return;
-      }
-      await Promise.all([...pending].map((promise) => promise.catch(() => {})));
+  private pendingLodApplies(scene: THREE.Scene) {
+    const pending = new Set<Promise<void>>();
+    if (this.lodApplying && this.lodApply) {
+      pending.add(this.lodApply);
     }
+    const visit = (object: THREE.Object3D) => {
+      const pager = object instanceof SplatMesh ? object.paged?.pager : null;
+      if (pager?.applying && pager.applied) {
+        pending.add(pager.applied);
+      }
+    };
+    scene.traverse(visit);
+    for (const generator of this.registeredSplatGenerators) {
+      visit(generator);
+    }
+    return pending;
   }
 
   private async updateInternal({
@@ -1180,11 +1174,34 @@ export class SparkRenderer extends THREE.Mesh {
     autoUpdate: boolean;
   }) {
     if (this.closing) return;
+    let selection:
+      | {
+          generators: SplatGenerator[];
+          visible: Set<SplatGenerator>;
+          globalEdits: SplatEdit[];
+        }
+      | undefined;
     if (!autoUpdate) {
       // An explicit update must generate the requested view, so it waits for
-      // LoD results being uploaded instead of skipping generation.
-      await this.waitForLodApply(scene);
-      if (this.closing) return;
+      // LoD results being uploaded instead of skipping generation. Callers
+      // may change the scene just for the call (exports), so the selection is
+      // taken now, and nothing awaits when nothing is uploading.
+      let pending = this.pendingLodApplies(scene);
+      if (pending.size > 0) {
+        const generators = [...this.getRegisteredSplatGenerators(scene)];
+        selection = {
+          generators,
+          visible: new Set(generators.filter(isObjectVisible)),
+          globalEdits: [...this.getRegisteredGlobalEdits(scene)],
+        };
+        while (pending.size > 0) {
+          await Promise.all(
+            [...pending].map((promise) => promise.catch(() => {})),
+          );
+          if (this.closing) return;
+          pending = this.pendingLodApplies(scene);
+        }
+      }
     }
     const renderer = this.renderer;
     if (this.ownsTimer) {
@@ -1228,8 +1245,10 @@ export class SparkRenderer extends THREE.Mesh {
         "Next accumulator is the same as the current accumulator",
       );
     }
-    const generators = this.getRegisteredSplatGenerators(scene);
-    const globalEdits = this.getRegisteredGlobalEdits(scene);
+    const generators =
+      selection?.generators ?? this.getRegisteredSplatGenerators(scene);
+    const globalEdits =
+      selection?.globalEdits ?? this.getRegisteredGlobalEdits(scene);
     const { version, mappingVersion, visibleGenerators, generate } =
       next.prepareGenerate({
         renderer,
@@ -1239,6 +1258,7 @@ export class SparkRenderer extends THREE.Mesh {
         renderSize: this.renderSize,
         previous: this.current,
         generators,
+        visible: selection?.visible,
         globalEdits,
         lodInstances: this.enableLod ? this.lodInstances : undefined,
         capacityHint: this.accumulatorCapacityHint,

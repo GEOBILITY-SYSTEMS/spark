@@ -463,6 +463,7 @@ export class SplatAccumulator {
     renderSize,
     previous,
     generators,
+    visible,
     globalEdits,
     lodInstances,
     capacityHint,
@@ -474,6 +475,8 @@ export class SplatAccumulator {
     renderSize: THREE.Vector2;
     previous: SplatAccumulator;
     generators: Iterable<SplatGenerator>;
+    /** Generators to treat as visible, instead of their current visibility. */
+    visible?: ReadonlySet<SplatGenerator>;
     globalEdits: Iterable<SplatEdit>;
     lodInstances?: Map<
       SplatMesh,
@@ -520,7 +523,7 @@ export class SplatAccumulator {
         object.generatorError = error;
       }
 
-      if (isObjectVisible(object)) {
+      if (visible ? visible.has(object) : isObjectVisible(object)) {
         visibleGenerators.push(object);
       }
     }
