@@ -146,7 +146,7 @@ type InstanceIndices = Record<string, {
     numSplats: number;
     indices: Uint32Array;
 }>;
-declare function traverseLodTrees({ maxSplats, pixelScaleLimit, lastPixelLimit, instances, traverseMode, lodTreeUpdates, raycastSplats, raycastOnly, incremental, }: {
+declare function traverseLodTrees({ maxSplats, pixelScaleLimit, lastPixelLimit, instances, traverseMode, lodTreeUpdates, raycastSplats, raycastOnly, incremental, maxPages, }: {
     maxSplats: number;
     pixelScaleLimit: number;
     lastPixelLimit?: number;
@@ -167,6 +167,8 @@ declare function traverseLodTrees({ maxSplats, pixelScaleLimit, lastPixelLimit, 
     /** Refresh only the raycast cut, leaving the rendered one as it is. */
     raycastOnly?: boolean;
     incremental?: boolean;
+    /** Pages the pager holds, or 0 if unknown; see LodCut::max_pages. */
+    maxPages?: number;
 }): {
     keyIndices: InstanceIndices;
     chunks: [number, number][];
