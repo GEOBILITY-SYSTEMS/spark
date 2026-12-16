@@ -1040,6 +1040,12 @@ export class SplatMesh extends SplatGenerator {
       return;
     }
     const paged = this.paged != null;
+    const pager = this.paged?.pager;
+    if (paged && !pager?.splatsChunkToPage.has(this.paged as PagedSplats)) {
+      // Released by LoD cleanup: its pages, which a cached raycast cut may
+      // still point into, can hold other splats now.
+      return;
+    }
     const ext = paged
       ? (this.paged?.pager?.extSplats ?? false)
       : this.extSplats != null;
@@ -1054,18 +1060,33 @@ export class SplatMesh extends SplatGenerator {
     const bufferSize = buffer.length / 4;
     let intersections = 0;
 
-    const numSplats =
+    let numSplats =
       this.raycastIndices?.numSplats ??
       (paged ? this.paged?.numSplats : this.context.numSplats.value) ??
       0;
-    const indices =
+    let indices =
       this.raycastIndices?.indices ??
       (paged
-        ? (this.paged?.dynoIndices.value.image.data as Uint32Array)
+        ? this.paged?.indices
         : this.context.enableLod.value
           ? (this.context.lodIndices.value.image.data as Uint32Array)
           : null) ??
       null;
+    const replacing = paged && pager?.applying ? pager.replacing : undefined;
+    if (indices && replacing && replacing.size > 0) {
+      // A LoD result is being uploaded: pages it refills may already hold
+      // the new chunks, which the previous selection must not pick.
+      const kept = new Uint32Array(numSplats);
+      let count = 0;
+      for (let i = 0; i < numSplats; i++) {
+        const index = indices[i];
+        if (!replacing.has(index >>> 16)) {
+          kept[count++] = index;
+        }
+      }
+      indices = kept;
+      numSplats = count;
+    }
 
     if (!ext) {
       const packed = paged

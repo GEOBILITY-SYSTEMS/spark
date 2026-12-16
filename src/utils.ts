@@ -316,8 +316,9 @@ export function getTransferable(ctx: unknown): Transferable[] {
       if (obj instanceof ArrayBuffer) {
         buffers.push(obj);
       } else if (ArrayBuffer.isView(obj)) {
-        // Handles TypedArrays and DataView
-        buffers.push(obj.buffer as ArrayBuffer);
+        // Handles TypedArrays and DataView. Views can share a buffer, and
+        // postMessage throws on a buffer listed twice.
+        traverse(obj.buffer);
       } else if (Array.isArray(obj)) {
         obj.forEach(traverse);
       } else {
@@ -1699,6 +1700,7 @@ export function uploadU32DataTextureRows(
   width: number,
   rows: number,
   data: Uint32Array,
+  startRow = 0,
 ) {
   const gl = renderer.getContext() as WebGL2RenderingContext;
 
@@ -1722,14 +1724,72 @@ export function uploadU32DataTextureRows(
     gl.TEXTURE_2D,
     0,
     0,
-    0,
+    startRow,
     width,
     rows,
     gl.RGBA_INTEGER,
     gl.UNSIGNED_INT,
     data,
+    startRow * width * 4,
   );
   renderer.state.unbindTexture();
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, currentFlipY);
   gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, currentPremultiply);
+}
+
+// Chrome copies uploads and readbacks through its GPU process at roughly
+// 1 GB/s, so a 20 MB transfer blocks the main thread for a whole frame.
+// Transfers are split into pieces of this many bytes, each in its own task,
+// so frames can render in between.
+export const TRANSFER_CHUNK_BYTES = 4 * 1024 * 1024;
+
+/** Resolves in a new task, letting the browser render a frame if one is due. */
+export function yieldTask() {
+  return new Promise<void>((resolve) => setTimeout(resolve, 0));
+}
+
+/**
+ * Uploads rows of a RGBA32UI texture in pieces of TRANSFER_CHUNK_BYTES,
+ * yielding between them. Returns false if `isValid` turned false meanwhile.
+ * Starts over if the WebGL context was restored meanwhile.
+ */
+export async function uploadU32DataTextureRowsChunked(
+  renderer: THREE.WebGLRenderer,
+  texture: THREE.Texture,
+  width: number,
+  rows: number,
+  data: Uint32Array,
+  isValid: () => boolean = () => true,
+) {
+  const rowsPerChunk = Math.max(
+    1,
+    Math.floor(TRANSFER_CHUNK_BYTES / (width * 16)),
+  );
+  const glTexture = () =>
+    (renderer.properties.get(texture) as { __webglTexture?: WebGLTexture })
+      .__webglTexture;
+  let target = glTexture();
+  for (let row = 0; row < rows; row += rowsPerChunk) {
+    if (row > 0) {
+      await yieldTask();
+      if (!isValid()) {
+        return false;
+      }
+      if (glTexture() !== target) {
+        // A restored context lost the texture and the rows uploaded so far.
+        renderer.initTexture(texture);
+        target = glTexture();
+        row = 0;
+      }
+    }
+    uploadU32DataTextureRows(
+      renderer,
+      texture,
+      width,
+      Math.min(rowsPerChunk, rows - row),
+      data,
+      row,
+    );
+  }
+  return true;
 }

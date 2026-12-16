@@ -43,7 +43,7 @@ test("re-shows a paged mesh whose root page was evicted", async ({
         maxPagedSplats: 65536 /* 1 page */,
         lodCleanupTimeoutMs: Number.POSITIVE_INFINITY,
       });
-      const camera = h.createCamera({ fov: 60, position: [0, 0, 9] });
+      h.createCamera({ fov: 60, position: [0, 0, 9] });
       const url = "/test/browser/fixtures/chunked/furry-logo-pedestal-lod.rad";
       const left = h.addSplatMesh({
         url,
@@ -73,11 +73,10 @@ test("re-shows a paged mesh whose root page was evicted", async ({
       const evicted = h.getPixels();
 
       // Re-enabling fetching alone schedules nothing; the next LoD update
-      // (here, the camera moving) refetches left's root chunk.
+      // refetches left's root chunk. It is requested without moving the
+      // camera, which would stream other chunks for the other view.
       spark.enableLodFetching = true;
-      camera.position.x += 1.0;
-      await h.settle();
-      camera.position.x -= 1.0;
+      spark.lodDirty = true;
       await h.settle();
       const recovered = h.getPixels();
 
@@ -147,7 +146,7 @@ test("purges queued updates when a LoD tree is cleaned up mid-callback", async (
       lodSplatCount: 10_000,
       lodCleanupTimeoutMs: 0,
     });
-    const camera = h.createCamera({ fov: 60, position: [0, 0, 7] });
+    h.createCamera({ fov: 60, position: [0, 0, 7] });
 
     const chunk0 = await h.holdRequest("**/furry-logo-pedestal-lod-0.radc");
     const mesh = h.addSplatMesh({
@@ -175,11 +174,9 @@ test("purges queued updates when a LoD tree is cleaned up mid-callback", async (
     await h.settle();
     const evicted = h.getPixels();
 
-    // Fetching back on, a camera move triggers the LoD update that refetches.
+    // Fetching back on, a LoD update for the same view refetches.
     spark.enableLodFetching = true;
-    camera.position.x += 1.0;
-    await h.settle();
-    camera.position.x -= 1.0;
+    spark.lodDirty = true;
     await h.settle();
     const recovered = h.getPixels();
     return { evicted, recovered };

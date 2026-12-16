@@ -24,13 +24,28 @@ export declare class PagedSplats implements SplatSource {
     sh2Codes?: Uint32Array;
     sh3Codes?: Uint32Array | [Uint32Array, Uint32Array];
     numSplats: number;
+    /** Total splats in the file (all LoD levels), known once the header loads. */
+    totalSplats: number;
     splatEncoding?: SplatEncoding;
     radMetaPromise?: Promise<{
         meta: RadMeta;
         chunksStart: number;
     }>;
     dynoNumSplats: dyno.DynoInt<"numSplats">;
+    /**
+     * GPU texture of the current LoD selection. It is uploaded without CPU
+     * data, so its `image.data` is `null`: read `indices` instead.
+     */
     dynoIndices: dyno.DynoUsampler2D<"indices", THREE.DataTexture>;
+    /**
+     * Paged splat indices of the current LoD selection, for CPU-side readers.
+     * The first `numSplats` entries are valid. Replaces reading
+     * `dynoIndices.value.image.data`, which is `null` now.
+     */
+    indices: Uint32Array;
+    private indicesTextures;
+    private updateId;
+    private restoreTarget?;
     rgbMinMaxLnScaleMinMax: dyno.DynoVec4<THREE.Vector4, "rgbMinMaxLnScaleMinMax">;
     lodOpacity: dyno.DynoBool<"lodOpacity">;
     dynoNumSh: dyno.DynoInt<"numSh">;
@@ -48,6 +63,22 @@ export declare class PagedSplats implements SplatSource {
     /** Draw nothing until the next update(), keeping the indices texture allocated. */
     clear(): void;
     update(numSplats: number, indices: Uint32Array): void;
+    /**
+     * Like `update`, but uploads in pieces in separate tasks. The previous
+     * selection stays in use until the upload completes. Returns false, without
+     * applying the selection, if the splats were disposed, another update
+     * started, or `isCurrent` turned false meanwhile.
+     */
+    updateChunked(numSplats: number, indices: Uint32Array, isCurrent?: () => boolean): Promise<boolean>;
+    private stopRestoring;
+    /**
+     * Uploads the current indices again. Runs on `webglcontextrestored`, after
+     * Three.js' own handler, which was added first.
+     */
+    restoreIndices: () => void;
+    private commitIndices;
+    /** The index texture not in use, with room for `usedRows` rows. */
+    private backIndicesTexture;
     prepareFetchSplat(): void;
     getNumSplats(): number;
     hasRgbDir(): boolean;
@@ -89,6 +120,11 @@ export interface SplatPagerOptions {
      */
     numFetchers?: number;
     /**
+     * Maximum fetched chunks paged in between two `beginFrame` calls.
+     * @default Infinity
+     */
+    pagesPerFrame?: number;
+    /**
      * Called after each chunk fetch attempt settles (success or failure);
      * a render is needed to page in the chunk or retry.
      */
@@ -104,8 +140,24 @@ export declare class SplatPager {
     curSh: number;
     autoDrive: boolean;
     numFetchers: number;
+    pagesPerFrame: number;
     onUpdate?: () => void;
     fetchPause: number;
+    /**
+     * True while a renderer uploads a LoD result's refilled pages and indices.
+     * Until both are in, other renderers sharing the pager must not generate,
+     * or they would read refilled pages through the old indices.
+     */
+    applying: boolean;
+    /** Settles once the LoD result being applied is in. */
+    applied?: Promise<void>;
+    /**
+     * While applying, the pages being refilled: CPU readers of the previous
+     * selection must skip them, as their data may already be the new chunk's.
+     */
+    replacing: Set<number>;
+    private framePages;
+    private disposed;
     splatsChunkToPage: Map<PagedSplats, ({
         page: number;
         lru: number;
@@ -192,8 +244,19 @@ export declare class SplatPager {
     private newUint32ArrayTexture;
     driveFetchers(): void;
     private allocateFreeable;
+    private pageBudget;
+    private backlogFull;
+    /** Pages whose contents the next `processUploads` replaces. */
+    replacedPages(): Set<number>;
+    /**
+     * Starts a new frame's paging budget and pages in chunks that waited for it.
+     */
+    beginFrame(): void;
     private processFetched;
+    private flushUploads;
     processUploads(): void;
+    /** Like `processUploads`, but one page per task. */
+    processUploadsChunked(): Promise<void>;
     /** True while chunk requests are in flight. */
     isFetching(): boolean;
     /**

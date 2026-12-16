@@ -2,7 +2,9 @@ import * as THREE from "three";
 import { afterEach, expect, test, vi } from "vitest";
 import { SparkRenderer } from "../../src/SparkRenderer";
 import { SplatAccumulator } from "../../src/SplatAccumulator";
+import { SplatGenerator } from "../../src/SplatGenerator";
 import { SplatMesh } from "../../src/SplatMesh";
+import type { PagedSplats } from "../../src/SplatPager";
 import { SplatWorker } from "../../src/SplatWorker";
 
 const renderers: SparkRenderer[] = [];
@@ -180,4 +182,127 @@ test("shutdown cancels an in-flight LoD traversal without waiting for the worker
   expect(worker.worker.terminate).toHaveBeenCalledTimes(1);
   expect(dispose).toHaveBeenCalledTimes(1);
   expect(worker.queue).toBeNull();
+});
+
+test("sort buffers follow the generated splats, not the accumulator's reserve", async () => {
+  const renderer = createRenderer();
+  renderer.readPause = 0;
+  renderer.sortDirty = true;
+  const current = renderer.current as unknown as {
+    numSplats: number;
+    maxSplats: number;
+  };
+  current.numSplats = 1_400_000;
+  current.maxSplats = 8_388_608;
+  const internal = renderer as unknown as {
+    driveSort(): Promise<void>;
+    readbackDepth(): Promise<void>;
+  };
+  vi.spyOn(internal, "readbackDepth").mockResolvedValue();
+  const worker = createWorker();
+  let sizes: { readback: number; ordering: number } | undefined;
+  vi.spyOn(worker, "call").mockImplementation((_name, args) => {
+    const { readback, ordering } = args as {
+      readback: Uint32Array;
+      ordering: Uint32Array;
+    };
+    sizes = { readback: readback.length, ordering: ordering.length };
+    return Promise.reject(new Error("stop after sizing"));
+  });
+  renderer.sortWorker = worker;
+  await expect(internal.driveSort()).rejects.toThrow("stop after sizing");
+  expect(sizes?.ordering).toBeGreaterThanOrEqual(1_400_000);
+  expect(sizes?.ordering).toBeLessThanOrEqual(1_400_000 * 1.25 + 16384);
+  expect(sizes?.readback).toBe(sizes?.ordering);
+});
+
+// Runs explicit updates up to generation, recording which generators each
+// one generates. A registered mesh that is not in the scene stands for a
+// paged mesh whose shared pager another renderer is refilling.
+function trackGeneration(renderer: SparkRenderer) {
+  const internal = renderer as unknown as {
+    driveLod(): void;
+    driveSort(): Promise<void>;
+  };
+  vi.spyOn(internal, "driveLod").mockImplementation(() => {});
+  vi.spyOn(internal, "driveSort").mockResolvedValue();
+  const generated: unknown[][] = [];
+  const prepare = SplatAccumulator.prototype.prepareGenerate;
+  vi.spyOn(SplatAccumulator.prototype, "prepareGenerate").mockImplementation(
+    function (this: SplatAccumulator, args) {
+      const prepared = prepare.call(this, args);
+      return {
+        ...prepared,
+        generate: () => {
+          generated.push(prepared.visibleGenerators);
+        },
+      };
+    },
+  );
+  let finish = () => {};
+  const pager = { applying: false, applied: Promise.resolve() };
+  const startApply = () => {
+    pager.applying = true;
+    pager.applied = new Promise<void>((resolve) => {
+      finish = () => {
+        pager.applying = false;
+        resolve();
+      };
+    });
+  };
+  const shared = new SplatMesh();
+  shared.paged = { pager } as unknown as PagedSplats;
+  renderer.registerSplatGenerator(shared);
+  return { generated, startApply, finishApply: () => finish() };
+}
+
+test("an explicit update waits for a LoD result applied by the renderer driving a shared pager", async () => {
+  const renderer = createRenderer();
+  const { generated, startApply, finishApply } = trackGeneration(renderer);
+  const scene = new THREE.Scene();
+  const generator = new SplatGenerator({ numSplats: 0 });
+  scene.add(generator);
+  renderer.registerSplatGenerator(generator);
+  startApply();
+  let done = false;
+  const update = renderer
+    .update({ scene, camera: new THREE.PerspectiveCamera() })
+    .then(() => {
+      done = true;
+    });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(done).toBe(false);
+  expect(generated).toEqual([]);
+  finishApply();
+  await update;
+  expect(generated).toEqual([[generator]]);
+});
+
+test("an explicit update generates the scene as it was when called", async () => {
+  const renderer = createRenderer();
+  const { generated, startApply, finishApply } = trackGeneration(renderer);
+  const scene = new THREE.Scene();
+  const generator = new SplatGenerator({ numSplats: 0 });
+  generator.visible = false;
+  scene.add(generator);
+  renderer.registerSplatGenerator(generator);
+  const camera = new THREE.PerspectiveCamera();
+
+  // Shown just for the call, as exports do, with nothing uploading: the
+  // generation happens before the call returns.
+  generator.visible = true;
+  const first = renderer.update({ scene, camera });
+  generator.visible = false;
+  expect(generated).toEqual([[generator]]);
+  await first;
+
+  // The same while a shared pager is refilled: the selection is kept across
+  // the wait.
+  startApply();
+  generator.visible = true;
+  const second = renderer.update({ scene, camera });
+  generator.visible = false;
+  finishApply();
+  await second;
+  expect(generated).toEqual([[generator], [generator]]);
 });

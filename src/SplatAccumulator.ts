@@ -143,15 +143,32 @@ export class SplatAccumulator {
 
   // Ensures our NewSplatAccumulator.target render target has enough space
   // to generate maxSplats total Gsplats, and reallocate if not large enough.
-  ensureGenerate({ maxSplats }: { maxSplats: number }) {
+  ensureGenerate({
+    maxSplats,
+    capacityHint = 0,
+  }: { maxSplats: number; capacityHint?: number }) {
     if (this.target && (maxSplats ?? 1) <= this.maxSplats) {
       return false;
     }
+    // Streaming LoD grows the splat count on nearly every update, and the
+    // first generate into a fresh target pays for zero-initializing all of it
+    // (over 100 ms at 8M splats). Small targets grow geometrically (bounded by
+    // one layer), which is cheap at their size. Once the selection reaches a
+    // quarter of the expected LoD capacity, allocate all of it, so a large
+    // target is reallocated once rather than at every doubling, without
+    // reserving it for views that never need that much.
+    const hint = (maxSplats ?? 1) * 4 >= capacityHint ? capacityHint : 0;
+    const grown = this.target
+      ? Math.min(
+          this.maxSplats * 2,
+          Math.max(maxSplats ?? 1, SPLAT_TEX_WIDTH * SPLAT_TEX_HEIGHT),
+        )
+      : 0;
     this.dispose();
 
     // The packed Gsplats are stored in a 2D array texture of max size
     // 2048 x 2048 x 2048, one RGBA32UI pixel = 4 uint32 = one Gsplat
-    const textureSize = getTextureSize(maxSplats ?? 1);
+    const textureSize = getTextureSize(Math.max(maxSplats ?? 1, hint, grown));
     const { width, height, depth } = textureSize;
     this.maxSplats = textureSize.maxSplats;
     this.target = new THREE.WebGLArrayRenderTarget(width, height, depth, {
@@ -446,8 +463,10 @@ export class SplatAccumulator {
     renderSize,
     previous,
     generators,
+    visible,
     globalEdits,
     lodInstances,
+    capacityHint,
   }: {
     renderer: THREE.WebGLRenderer;
     timer: THREE.Timer;
@@ -456,11 +475,14 @@ export class SplatAccumulator {
     renderSize: THREE.Vector2;
     previous: SplatAccumulator;
     generators: Iterable<SplatGenerator>;
+    /** Generators to treat as visible, instead of their current visibility. */
+    visible?: ReadonlySet<SplatGenerator>;
     globalEdits: Iterable<SplatEdit>;
     lodInstances?: Map<
       SplatMesh,
       { numSplats: number; texture: THREE.DataTexture }
     >;
+    capacityHint?: number;
   }) {
     this.viewToWorld.copy(camera.matrixWorld);
     camera.getWorldPosition(this.viewOrigin);
@@ -501,7 +523,7 @@ export class SplatAccumulator {
         object.generatorError = error;
       }
 
-      if (isObjectVisible(object)) {
+      if (visible ? visible.has(object) : isObjectVisible(object)) {
         visibleGenerators.push(object);
       }
     }
@@ -554,7 +576,7 @@ export class SplatAccumulator {
       mappingVersion: this.mappingVersion,
       visibleGenerators,
       generate: () => {
-        this.ensureGenerate({ maxSplats });
+        this.ensureGenerate({ maxSplats, capacityHint });
 
         for (const { node, base, count } of this.mapping) {
           const { generator, covGenerator } = node;
